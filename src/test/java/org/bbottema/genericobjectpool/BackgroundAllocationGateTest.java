@@ -1,6 +1,8 @@
 package org.bbottema.genericobjectpool;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -11,6 +13,53 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.bbottema.genericobjectpool.PoolTestResources.await;
 
 class BackgroundAllocationGateTest {
+    @Test
+    void aLazyPoolStaysEmptyAcrossMaintenancePasses() throws Exception {
+        final CountDownLatch checked = new CountDownLatch(3);
+        final AtomicInteger allocations = new AtomicInteger();
+        final GenericObjectPool<Integer> pool = new GenericObjectPool<>(PoolConfig.<Integer>builder()
+                .maxPoolsize(1).build(), new Allocator<Integer>() {
+                    @Override public boolean isBackgroundAllocationAllowed() {
+                        checked.countDown();
+                        return true;
+                    }
+                    @Override public Integer allocate() { return allocations.incrementAndGet(); }
+                });
+        try {
+            assertThat(checked.await(5, SECONDS)).isTrue();
+            assertThat(allocations.get()).isZero();
+            assertThat(pool.getCurrentlyAllocated()).isZero();
+        } finally {
+            pool.shutdown().get(5, SECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void aFailingPermissionCheckDoesNotKillMaintenanceOrLeakAReservation(final int failingCheck) throws Exception {
+        final AtomicInteger checks = new AtomicInteger();
+        final GateAllocator allocator = new GateAllocator() {
+            @Override public boolean isBackgroundAllocationAllowed() {
+                if (checks.incrementAndGet() == failingCheck) { throw new IllegalStateException("scripted gate failure"); }
+                return true;
+            }
+        };
+        final GenericObjectPool<Integer> pool = pool(allocator);
+        try {
+            final PoolableObject<Integer> replenished = pool.claimMatching(entry -> true, 5, SECONDS);
+            assertThat(replenished).isNotNull();
+            try {
+                assertThat(checks.get()).isGreaterThan(failingCheck);
+                assertThat(allocator.allocations.get()).isEqualTo(1);
+                assertThat(pool.getCurrentlyAllocated()).isEqualTo(1);
+            } finally {
+                replenished.release();
+            }
+        } finally {
+            pool.shutdown().get(5, SECONDS);
+        }
+    }
+
     @Test
     void deferredBackgroundWorkDoesNotReserveCapacityOrPreventExplicitClaims() throws Exception {
         final GateAllocator allocator = new GateAllocator();

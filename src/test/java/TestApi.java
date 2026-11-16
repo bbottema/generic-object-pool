@@ -1,5 +1,4 @@
 import lombok.RequiredArgsConstructor;
-import lombok.var;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.bbottema.genericobjectpool.Allocator;
 import org.bbottema.genericobjectpool.GenericObjectPool;
@@ -7,7 +6,6 @@ import org.bbottema.genericobjectpool.PoolConfig;
 import org.bbottema.genericobjectpool.PoolMetrics;
 import org.bbottema.genericobjectpool.PoolableObject;
 import org.bbottema.genericobjectpool.expirypolicies.TimeoutSinceCreationExpirationPolicy;
-import org.bbottema.genericobjectpool.util.SleepUtil;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.AfterEach;
@@ -25,7 +23,6 @@ import java.util.function.Predicate;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.bbottema.genericobjectpool.PoolTestResources.await;
 import static org.bbottema.genericobjectpool.PoolTestResources.result;
 
@@ -223,13 +220,10 @@ public class TestApi {
                 .maxPoolsize(3).build();
         GenericObjectPool<AtomicReference<Integer>> pool = resources.pool(poolConfig, new MyAllocator());
         
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isZero();
         resources.remember(pool.claim());
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(1);
         resources.remember(pool.claim());
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(2);
         assertThat(pool.getPoolMetrics().getTotalClaimed()).isEqualTo(2);
     }
@@ -241,27 +235,23 @@ public class TestApi {
                 .maxPoolsize(3).build();
         GenericObjectPool<AtomicReference<Integer>> pool = resources.pool(poolConfig, new MyAllocator());
         
-        TimeUnit.MILLISECONDS.sleep(50);
+        await("core pool filled", () -> pool.getCurrentlyAllocated() == 2);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(2);
         PoolableObject<AtomicReference<Integer>> claim1 = requireNonNull(resources.remember(pool.claim()));
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(2);
         PoolableObject<AtomicReference<Integer>> claim2 = requireNonNull(resources.remember(pool.claim()));
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(2);
         PoolableObject<AtomicReference<Integer>> claim3 = requireNonNull(resources.remember(pool.claim()));
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(3);
         
         claim1.release();
         claim2.release();
         claim3.release();
-        TimeUnit.MILLISECONDS.sleep(50);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(3);
         claim1.invalidate();
         claim2.invalidate();
         claim3.invalidate();
-        TimeUnit.MILLISECONDS.sleep(50);
+        await("core replenished after invalidation", () -> pool.getCurrentlyAllocated() == 2);
         assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(2);
         assertThat(pool.getPoolMetrics().getTotalAllocated()).isEqualTo(5);
         assertThat(pool.getPoolMetrics().getTotalClaimed()).isEqualTo(3);
@@ -276,9 +266,7 @@ public class TestApi {
                 .build();
         GenericObjectPool<AtomicReference<Integer>> pool = resources.pool(poolConfig, new MyAllocator());
 
-        assertTrue(waitAndCheck(pool, 130));
-        assertTrue(waitAndCheck(pool, 230));
-        assertTrue(waitAndCheck(pool, 310));
+        await("expired core objects were replaced", () -> pool.getPoolMetrics().getTotalAllocated() >= 4);
         assertThat(pool.getPoolMetrics().getTotalClaimed()).isZero();
     }
 
@@ -290,7 +278,7 @@ public class TestApi {
                 .build();
         GenericObjectPool<AtomicReference<Integer>> pool = resources.pool(poolConfig, new MyAllocator());
 
-        assertTrue(waitAndCheck(pool, 100));
+        await("core pool ready for matching", () -> pool.getCurrentlyAllocated() == 2);
 
         PoolableObject<AtomicReference<Integer>> matchingClaim = resources.remember(pool.claimMatching(new Predicate<PoolableObject<AtomicReference<Integer>>>() {
             @Override
@@ -337,7 +325,7 @@ public class TestApi {
         GenericObjectPool<AtomicReference<Integer>> pool = resources.pool(poolConfig, new MyAllocator());
         final AtomicLong matchedIdleAgeMs = new AtomicLong();
 
-        assertTrue(waitAndCheck(pool, 100, 1));
+        await("core pool ready for idle claim", () -> pool.getCurrentlyAllocated() == 1);
 
         PoolableObject<AtomicReference<Integer>> matchingClaim = resources.remember(pool.claimMatching(new Predicate<PoolableObject<AtomicReference<Integer>>>() {
             @Override
@@ -368,7 +356,7 @@ public class TestApi {
         final GenericObjectPool<AtomicReference<Integer>> pool = resources.pool(poolConfig, new MyAllocator());
         ExecutorService es = resources.singleWorker();
 
-        assertTrue(waitAndCheck(pool, 100));
+        await("core pool ready for concurrent claims", () -> pool.getCurrentlyAllocated() == 2);
 
         PoolableObject<AtomicReference<Integer>> maintenanceClaim = resources.remember(pool.claimMatching(new Predicate<PoolableObject<AtomicReference<Integer>>>() {
             @Override
@@ -393,22 +381,6 @@ public class TestApi {
         requireNonNull(maintenanceClaim).release();
         es.shutdown();
         pool.shutdown();
-    }
-
-    private boolean waitAndCheck(GenericObjectPool<AtomicReference<Integer>> pool, int maxSleep) {
-        return waitAndCheck(pool, maxSleep, 2);
-    }
-
-    private boolean waitAndCheck(GenericObjectPool<AtomicReference<Integer>> pool, int maxSleep, int expectedAllocated) {
-        var slept = 0;
-        while (slept < maxSleep) {
-            if (pool.getPoolMetrics().getCurrentlyAllocated() == expectedAllocated) {
-                return true;
-            }
-            SleepUtil.sleep(25);
-            slept += 25;
-        }
-        return false;
     }
 
     private void assertDeallocated(final AtomicReference<PoolableObject<AtomicReference<Integer>>> claimedPoolable1) {

@@ -3,8 +3,89 @@ version: 2.1
 orbs:
   github-maven-deploy: github-maven-deploy/github-maven-deploy@1.3.2
 
-mvn-build-test-command: &mvn-build-test-command
-  mvn-build-test-command: mvn verify -Dmaven.javadoc.skip=true -Djacoco.skip=true -Dlicense.skip=true
+commands:
+  restore-maven:
+    steps:
+      - restore_cache:
+          keys:
+            - pool-maven-v1-{{ checksum "pom.xml" }}-{{ checksum "benchmarks/pom.xml" }}
+            - pool-maven-v1-
+  store-tests:
+    steps:
+      - store_test_results:
+          path: target/surefire-reports
+      - store_test_results:
+          path: target/stress-reports
+      - store_artifacts:
+          path: target/surefire-reports
+      - store_artifacts:
+          path: target/stress-reports
+
+jobs:
+  build-and-test:
+    docker:
+      - image: cimg/openjdk:8.0
+    working_directory: ~/project
+    steps:
+      - checkout
+      - restore-maven
+      - run:
+          name: Java 8 regression tests, coverage, packaging and static analysis
+          command: mvn -B clean verify -Pcoverage -Dmaven.javadoc.skip=true -Dlicense.skip=true
+      - run:
+          name: Compile and run compatibility fixtures on Java 8
+          command: bash scripts/verify-compatibility.sh java8
+      - run:
+          name: Seeded mixed-operation stress tests on Java 8
+          command: mvn -B surefire:test -Pstress
+      - store-tests
+      - store_artifacts:
+          path: target/site/jacoco
+      - save_cache:
+          key: pool-maven-v1-{{ checksum "pom.xml" }}-{{ checksum "benchmarks/pom.xml" }}
+          paths:
+            - ~/.m2/repository
+      - persist_to_workspace:
+          root: .
+          paths:
+            - target
+
+  verify-java21:
+    docker:
+      - image: cimg/openjdk:21.0
+    working_directory: ~/project
+    steps:
+      - checkout
+      - restore-maven
+      - attach_workspace:
+          at: .
+      # Run Java 8 bytecode on a modern runtime; the legacy Lombok compiler remains on JDK 8.
+      - run:
+          name: Regression tests on Java 21
+          command: mvn -B surefire:test -Dnet.bytebuddy.experimental=true
+      - run:
+          name: Seeded mixed-operation stress tests on Java 21
+          command: mvn -B surefire:test -Pstress -Dnet.bytebuddy.experimental=true
+      - run:
+          name: Binary compatibility and modern module-path consumer
+          command: bash scripts/verify-compatibility.sh modern
+      - store-tests
+
+  benchmarks:
+    docker:
+      - image: cimg/openjdk:21.0
+    working_directory: ~/project
+    steps:
+      - checkout
+      - restore-maven
+      - attach_workspace:
+          at: .
+      - run:
+          name: JMH smoke checks and repeated reuse measurements
+          command: bash scripts/benchmark-ci.sh
+          no_output_timeout: 10m
+      - store_artifacts:
+          path: benchmarks/target/results
 
 mvn-deploy-command: &mvn-deploy-command
   mvn-deploy-command:  |
@@ -15,28 +96,40 @@ mvn-deploy-command: &mvn-deploy-command
 workflows:
   workflow:
     jobs:
-      - github-maven-deploy/build-and-test:
-          <<: *mvn-build-test-command
-          filters:
-            branches:
-              only: master
+      - build-and-test
+      - verify-java21:
+          requires: [build-and-test]
+      - benchmarks:
+          requires: [build-and-test]
 
       - github-maven-deploy/approve-deploy-patch-version:
           type: approval
           requires:
-            - github-maven-deploy/build-and-test
+            - build-and-test
+            - verify-java21
+            - benchmarks
+          filters: {branches: {only: master}}
       - github-maven-deploy/approve-deploy-minor-version:
           type: approval
           requires:
-            - github-maven-deploy/build-and-test
+            - build-and-test
+            - verify-java21
+            - benchmarks
+          filters: {branches: {only: master}}
       - github-maven-deploy/approve-deploy-major-version:
           type: approval
           requires:
-            - github-maven-deploy/build-and-test
+            - build-and-test
+            - verify-java21
+            - benchmarks
+          filters: {branches: {only: master}}
       - github-maven-deploy/approve-deploy-as-is-version:
           type: approval
           requires:
-            - github-maven-deploy/build-and-test
+            - build-and-test
+            - verify-java21
+            - benchmarks
+          filters: {branches: {only: master}}
 
       - github-maven-deploy/deploy-patch-version:
           requires:

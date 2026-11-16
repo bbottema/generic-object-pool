@@ -101,12 +101,31 @@ This library is the lowest pooling layer in the ecosystem. For changes affecting
 
 ## 6. Verify
 
-Run focused tests first, then the same verification shape used by CircleCI:
+Run focused tests first, then the Java 8 verification and coverage lane used by CircleCI:
 
 ```powershell
-mvn -Dtest=SimpleSingleObjectPoolTest test
-mvn verify -Dmaven.javadoc.skip=true -Djacoco.skip=true -Dlicense.skip=true
+mvn '-Dtest=ExpirationLifecycleTest,LifecycleRaceTest' test '-Dlicense.skip=true'
+mvn clean verify -Pcoverage '-Dmaven.javadoc.skip=true' '-Dlicense.skip=true'
+mvn surefire:test -Pstress
 ```
+
+The regular suite excludes the `stress` tag. `-Pstress` selects only that tag and writes separate XML reports to
+`target/stress-reports`. Its default workload uses two seeds, 12 workers, 400 operations per worker, lazy/core pools,
+and shutdown both during and after load. Every successful lease must have one owner, capacity metrics must stay bounded,
+and every created resource must be disposed exactly once after shutdown. Failures in pool-owned callbacks are also
+collected and asserted. Reproduce operation choices from a failing test name, or increase the workload:
+
+```powershell
+mvn test -Pstress '-Dpool.stress.seed=24301' '-Dpool.stress.seeds=1' '-Dpool.stress.workers=16' '-Dpool.stress.iterations=2000' '-Dlicense.skip=true'
+```
+
+Seeds reproduce operation choices; operating-system thread scheduling can still differ. Keep deterministic latch/barrier
+regressions for individual races. Tests wait for observable conditions and disposal completion, rather than assuming a
+fixed sleep proves expiration or cleanup.
+
+`-Pcoverage` uses an on-the-fly JaCoCo agent, writes HTML/XML under `target/site/jacoco`, and enforces a 90% line-coverage
+floor. It overrides the inherited offline instrumentation so packaged classes retain their normal null checks and need no
+JaCoCo runtime. The percentage is a regression floor, not proof of concurrency safety; generated methods also affect totals.
 
 When public packaging or JPMS metadata changes, inspect the built JAR as well as the source tree. The published automatic module name is `org.bbottema.genericobjectpool`.
 
@@ -123,6 +142,17 @@ and checks the new API on Java 8/21 classpaths and the modern module path. Run t
 `mvn surefire:test -Djacoco.skip=true -Dnet.bytebuddy.experimental=true` under JDK 21 as a separate runtime lane;
 the extra property lets the existing test-only Byte Buddy version instrument Java 21 classes. The release compilation
 remains Java 8, and the standalone compatibility probes do not depend on Mockito or Byte Buddy.
+
+CircleCI runs the regular and stress suites on both Java 8 and Java 21. The Linux compatibility script runs in two stages:
+`bash scripts/verify-compatibility.sh java8` compiles the legacy/current consumer fixtures, then
+`bash scripts/verify-compatibility.sh modern` runs those same classes and checks the module path on Java 21. The Java 8
+job passes its packaged JAR and compiled classes to the other jobs through the workflow workspace.
+
+The benchmark job exercises all JMH methods, then records repeated throughput, latency and allocation measurements for
+reuse with one and eight callers. JSON results and test/coverage reports are stored as CI artifacts. Benchmark failures
+fail the job; shared-runner timing values have no hard pass/fail threshold. All three validation jobs run on implementation
+branches and must pass before release approval gates become available on `master`. See [benchmarks/README.md](benchmarks/README.md)
+for local benchmarking and interpretation.
 
 ## 7. Documentation and release notes
 

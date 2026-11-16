@@ -21,6 +21,12 @@
 		<automaticModuleName>org.bbottema.genericobjectpool</automaticModuleName>
 		<license.owner.name>Benny Bottema</license.owner.name>
 		<license.owner.email>benny@bennybottema.com</license.owner.email>
+		<jacoco.skip>true</jacoco.skip>
+		<poolTestArgLine></poolTestArgLine>
+		<argLine></argLine>
+		<pool.test.groups></pool.test.groups>
+		<pool.test.excludedGroups>stress</pool.test.excludedGroups>
+		<pool.test.reportDirectory>${project.build.directory}/surefire-reports</pool.test.reportDirectory>
 	</properties>
 
 	<scm>
@@ -47,6 +53,52 @@
 
 	<build>
 		<plugins>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-surefire-plugin</artifactId>
+				<version>3.5.4</version>
+				<configuration>
+					<argLine>@{poolTestArgLine} ${argLine}</argLine>
+					<groups>${pool.test.groups}</groups>
+					<excludedGroups>${pool.test.excludedGroups}</excludedGroups>
+					<reportsDirectory>${pool.test.reportDirectory}</reportsDirectory>
+					<testFailureIgnore>false</testFailureIgnore>
+					<failIfNoTests>true</failIfNoTests>
+				</configuration>
+			</plugin>
+			<plugin>
+				<groupId>org.jacoco</groupId>
+				<artifactId>jacoco-maven-plugin</artifactId>
+				<version>0.8.14</version>
+				<executions>
+					<!-- Replace the parent's offline instrumentation: packaged classes must remain usable without JaCoCo. -->
+					<execution>
+						<id>instrument</id>
+						<phase>none</phase>
+					</execution>
+					<execution>
+						<id>default-prepare-agent</id>
+						<configuration combine.self="override">
+							<propertyName>poolTestArgLine</propertyName>
+						</configuration>
+					</execution>
+					<execution>
+						<id>coverage-report</id>
+						<phase>verify</phase>
+						<goals><goal>report</goal><goal>check</goal></goals>
+						<configuration>
+							<rules>
+								<rule>
+									<element>BUNDLE</element>
+									<limits>
+										<limit><counter>LINE</counter><value>COVEREDRATIO</value><minimum>0.90</minimum></limit>
+									</limits>
+								</rule>
+							</rules>
+						</configuration>
+					</execution>
+				</executions>
+			</plugin>
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-jar-plugin</artifactId>
@@ -125,4 +177,19 @@
 			<scope>provided</scope>
 		</dependency>
 	</dependencies>
+
+	<profiles>
+		<profile>
+			<id>coverage</id>
+			<properties><jacoco.skip>false</jacoco.skip></properties>
+		</profile>
+		<profile>
+			<id>stress</id>
+			<properties>
+				<pool.test.groups>stress</pool.test.groups>
+				<pool.test.excludedGroups></pool.test.excludedGroups>
+				<pool.test.reportDirectory>${project.build.directory}/stress-reports</pool.test.reportDirectory>
+			</properties>
+		</profile>
+	</profiles>
 </project>
