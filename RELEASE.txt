@@ -3,6 +3,13 @@ https://github.com/bbottema/generic-object-pool
 
 RELEASE NOTES generic-object-pool
 
+v2.7.0 (12 December 2026)
+
+- #27: Check capacity without borrowing an object. Subscribe to all changes or only to increases.
+- Claim an object without waiting for a place in the pool, or observe when an ordinary claim waits for capacity.
+- Supports Java 8 and the automatic module name org.bbottema.genericobjectpool.
+
+
 v2.6.0 (12 October 2026)
 
 - #26: Pause automatic pool top-up with Allocator.isBackgroundAllocationAllowed(), for example while an application handles a service outage.
