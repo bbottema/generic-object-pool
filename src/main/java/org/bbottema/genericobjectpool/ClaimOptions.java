@@ -1,5 +1,8 @@
 package org.bbottema.genericobjectpool;
 
+import lombok.AccessLevel;
+import lombok.Builder;
+
 import java.util.concurrent.TimeUnit;
 
 import static java.util.Objects.requireNonNull;
@@ -14,10 +17,13 @@ import static java.util.Objects.requireNonNull;
 public final class ClaimOptions {
 	private final long timeoutNanos;
 	private final ClaimControl claimControl;
+	private final Runnable capacityWait;
 
-	private ClaimOptions(final long timeoutNanos, final ClaimControl claimControl) {
+	@Builder(access = AccessLevel.PRIVATE, toBuilder = true)
+	private ClaimOptions(final long timeoutNanos, final ClaimControl claimControl, final Runnable capacityWait) {
 		this.timeoutNanos = timeoutNanos;
 		this.claimControl = claimControl;
+		this.capacityWait = capacityWait;
 	}
 
 	/** Creates settings with a non-negative total acquisition budget; zero never starts preparation. */
@@ -25,17 +31,34 @@ public final class ClaimOptions {
 		if (duration < 0) {
 			throw new IllegalArgumentException("Claim timeout must not be negative");
 		}
-		return new ClaimOptions(requireNonNull(unit, "unit").toNanos(duration), null);
+		return builder()
+				.timeoutNanos(requireNonNull(unit, "unit").toNanos(duration))
+				.build();
 	}
 
 	/** Creates settings with no time limit; a claim control can still cancel the acquisition. */
 	public static ClaimOptions withoutTimeout() {
-		return new ClaimOptions(Long.MAX_VALUE, null);
+		return builder()
+				.timeoutNanos(Long.MAX_VALUE)
+				.build();
 	}
 
 	/** Returns new settings using this control; neither object requests cancellation merely by being configured. */
 	public ClaimOptions withClaimControl(final ClaimControl control) {
-		return new ClaimOptions(timeoutNanos, requireNonNull(control, "control"));
+		return toBuilder()
+				.claimControl(requireNonNull(control, "control"))
+				.build();
+	}
+
+	/**
+	 * Find out when a claim actually has to wait for capacity. The action runs on the claiming thread
+	 * outside pool locks. It can run again after a wake-up if another borrower won the race.
+	 * Keep it quick, as the timeout continues during the notification.
+	 */
+	public ClaimOptions onCapacityWait(final Runnable action) {
+		return toBuilder()
+				.capacityWait(requireNonNull(action, "action"))
+				.build();
 	}
 
 	/**
@@ -43,6 +66,11 @@ public final class ClaimOptions {
 	 * context down without restarting it. Ordinary callers can pass these options directly to a pool's claim method.
 	 */
 	public AllocationContext start() {
-		return new AllocationContext(System.nanoTime(), timeoutNanos, claimControl);
+		return AllocationContext.builder()
+				.startedAtNanos(System.nanoTime())
+				.timeoutNanos(timeoutNanos)
+				.claimControl(claimControl)
+				.capacityWait(capacityWait)
+				.build();
 	}
 }

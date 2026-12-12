@@ -76,6 +76,9 @@ final class ClaimAttempt implements AutoCloseable {
 		if (!canContinue()) {
 			return false;
 		}
+		if (context != null) {
+			context.capacityWaitStarted();
+		}
 		final long remaining = remainingWaitNanos();
 		final long interval = matching ? Math.min(RECHECK_NANOS, remaining) : remaining;
 		final boolean signalled = wakeUp.tryAcquire(interval, TimeUnit.NANOSECONDS);

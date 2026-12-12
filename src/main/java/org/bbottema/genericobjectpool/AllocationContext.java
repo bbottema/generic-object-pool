@@ -1,5 +1,7 @@
 package org.bbottema.genericobjectpool;
 
+import lombok.AccessLevel;
+import lombok.Builder;
 import org.bbottema.genericobjectpool.util.Timeout;
 
 import java.util.ArrayList;
@@ -23,18 +25,20 @@ public final class AllocationContext {
 	private final long timeoutNanos;
 	private final ClaimControl claimControl;
 	private final Object claimIdentity;
+	private final Runnable capacityWait;
 	private final List<CancellationRegistration> registrations = new ArrayList<>();
 	private boolean handlersDetached;
 
-	AllocationContext(final long startedAtNanos, final long timeoutNanos, final ClaimControl claimControl) {
-		this(startedAtNanos, timeoutNanos, claimControl, new Object());
-	}
-
-	private AllocationContext(final long startedAtNanos, final long timeoutNanos, final ClaimControl claimControl, final Object claimIdentity) {
+	@Builder(access = AccessLevel.PACKAGE, toBuilder = true)
+	private AllocationContext(final long startedAtNanos, final long timeoutNanos, final ClaimControl claimControl,
+			final Object claimIdentity, final Runnable capacityWait) {
 		this.startedAtNanos = startedAtNanos;
 		this.timeoutNanos = timeoutNanos;
 		this.claimControl = claimControl;
-		this.claimIdentity = claimIdentity;
+		this.claimIdentity = claimIdentity != null
+				? claimIdentity
+				: new Object();
+		this.capacityWait = capacityWait;
 	}
 
 	/**
@@ -47,6 +51,17 @@ public final class AllocationContext {
 	 */
 	public Object getClaimIdentity() {
 		return claimIdentity;
+	}
+
+	/** Integration hook for a cluster about to wait for any member. No allocator or pool lock may be held. */
+	public void capacityWaitStarted() {
+		if (capacityWait != null) {
+			try {
+				capacityWait.run();
+			} catch (RuntimeException failure) {
+				org.slf4j.LoggerFactory.getLogger(AllocationContext.class).warn("Capacity wait observation failed", failure);
+			}
+		}
 	}
 
 	/** Returns whether the caller requested cancellation, not whether cleanup is finished. */
@@ -83,7 +98,9 @@ public final class AllocationContext {
 	public AllocationContext limitedTo(final Timeout timeout) {
 		requireNonNull(timeout, "timeout");
 		final long limit = Math.max(0, timeout.getTimeUnit().toNanos(timeout.getDuration()));
-		return new AllocationContext(startedAtNanos, Math.min(timeoutNanos, limit), claimControl, claimIdentity);
+		return toBuilder()
+				.timeoutNanos(Math.min(timeoutNanos, limit))
+				.build();
 	}
 
 	/**
