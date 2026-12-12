@@ -46,9 +46,35 @@ class ClaimControlTest {
 
 	@Test
 	void limitingAnOuterBudgetDoesNotRestartItsClock() {
-		final AllocationContext elapsed = new AllocationContext(System.nanoTime() - SECONDS.toNanos(5), SECONDS.toNanos(10), null);
+		final AllocationContext elapsed = AllocationContext.builder()
+				.startedAtNanos(System.nanoTime() - SECONDS.toNanos(5))
+				.timeoutNanos(SECONDS.toNanos(10))
+				.build();
 		assertThat(elapsed.limitedTo(new Timeout(3, SECONDS)).isTimedOut()).isTrue();
 		assertThat(elapsed.limitedTo(new Timeout(30, SECONDS)).getRemainingTime(SECONDS)).isBetween(3L, 5L);
+	}
+
+	@Test
+	void narrowingPreservesObserversAndControlWhileEachContextOwnsItsHandlers() {
+		final ClaimControl control = new ClaimControl();
+		final AtomicInteger waits = new AtomicInteger();
+		final AllocationContext original = ClaimOptions.withTimeout(2, SECONDS)
+				.onCapacityWait(waits::incrementAndGet)
+				.withClaimControl(control)
+				.start();
+		final AllocationContext narrowed = original.limitedTo(new Timeout(1, SECONDS));
+
+		final AtomicInteger originalCancellations = new AtomicInteger();
+		final AtomicInteger narrowedCancellations = new AtomicInteger();
+		original.onCancellation(originalCancellations::incrementAndGet);
+		narrowed.onCancellation(narrowedCancellations::incrementAndGet);
+		narrowed.capacityWaitStarted();
+		original.detachCancellationHandlers();
+		control.requestCancellation();
+
+		assertThat(waits).hasValue(1);
+		assertThat(originalCancellations).hasValue(0);
+		assertThat(narrowedCancellations).hasValue(1);
 	}
 
 	@Test

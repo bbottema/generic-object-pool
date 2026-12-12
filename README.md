@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/generic-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22generic-object-pool%22)
-[![Javadocs](https://img.shields.io/badge/javadoc-2.6.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-2.7.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/b1183f7def224cd7b505b42a9a1e2b65.svg?style=flat)](https://www.codacy.com/app/b-bottema/generic-object-pool)
 
 # generic-object-pool
@@ -25,7 +25,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>generic-object-pool</artifactId>
-	<version>2.6.0</version>
+	<version>2.7.0</version>
 </dependency>
 ```
 
@@ -33,6 +33,12 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.genericobjectpool`.
 
 ## Release Notes
+
+2.7.0 (12 December 2026)
+
+- [#27](https://github.com/bbottema/generic-object-pool/issues/27) adds capacity checks and subscriptions. Call `hasCapacity()` to see whether an idle object or an allocation slot is available. Register for all changes or just increases.
+- Use `claimIfAvailable()` to skip waiting for a place in the pool. Object allocation and validation still follow the existing claim rules. `ClaimOptions.onCapacityWait(...)` lets callers observe a capacity wait when it occurs.
+- Supports Java 8 and the automatic module name `org.bbottema.genericobjectpool`.
 
 2.6.0 (12 October 2026)
 
@@ -107,6 +113,32 @@ Keep the check quick and thread-safe: the maintenance worker polls it outside po
 immediately before creating a resource. A runtime exception in the check is logged and postpones top-up. This is not a
 circuit breaker for explicit claims, and it does not schedule retries or detect service recovery for you. Existing allocators
 need no changes: the default returns `true`. This API is available from 2.6.0.
+
+#### Can I take work now?
+
+Suppose your next job loads a large file. You can leave it on disk until the pool has an idle object or room to create one.
+Subscribe first and then check, so a return between those two steps cannot be missed.
+
+```java
+try (CapacitySubscription changes = pool.onCapacityChange(dispatcher::wakeUp)) {
+    if (pool.hasCapacity()) {
+        dispatcher.wakeUp();
+    }
+    dispatcher.runUntilStopped();
+}
+```
+
+The example's dispatcher belongs to your application. Its wake-up should be quick. A change can mean that capacity fell,
+and another producer may have taken the last place. Recheck before fetching work. Closing the subscription detaches it.
+
+Use `onCapacityAvailable` to hear only about openings. If you also need to measure waiting, supply
+`ClaimOptions.withTimeout(5, SECONDS).onCapacityWait(timer::startIfNeeded)`. The action runs on the claiming thread
+outside pool locks and may repeat if another caller wins after a wake-up.
+
+An allocation in progress takes a place. A failed allocation, return or invalidation can make room again.
+Use `claimIfAvailable()` to skip the wait for a place. The normal allocation and validation steps can still take time.
+If you are coordinating a larger operation, pass its running `AllocationContext` to `claimIfAvailable(context)`.
+A successful claim still needs release or invalidation. See [#27](https://github.com/bbottema/generic-object-pool/issues/27).
 
 #### Claim / release API
 

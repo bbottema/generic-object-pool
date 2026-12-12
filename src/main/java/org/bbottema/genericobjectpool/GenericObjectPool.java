@@ -8,6 +8,7 @@ import org.bbottema.genericobjectpool.util.Timeout;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.concurrent.CompletionException;
@@ -52,12 +53,95 @@ public class GenericObjectPool<T> {
 	private int currentlyClaimed;
 	private int pendingAllocations;
 	private int pendingClaims;
+	private final CopyOnWriteArrayList<Runnable> capacityListeners = new CopyOnWriteArrayList<>();
+	private final CopyOnWriteArrayList<Runnable> openingListeners = new CopyOnWriteArrayList<>();
+	private int lastCapacity;
 
 	public GenericObjectPool(final PoolConfig<T> poolConfig, @NotNull final Allocator<T> allocator) {
 		this.poolConfig = requireNonNull(poolConfig, "poolConfig");
 		this.allocator = requireNonNull(allocator, "allocator");
+		lastCapacity = poolConfig.getMaxPoolsize();
 		poolConfig.getThreadFactory().newThread(new AutoAllocator()).start();
 		poolConfig.getThreadFactory().newThread(new AutoDeallocator()).start();
+	}
+
+	/**
+	 * Can another caller take an idle object or start allocating one? This check leaves the pool untouched.
+	 * An allocation or a health check during the actual claim can still take time or fail.
+	 */
+	public boolean hasCapacity() {
+		claimLock.lock();
+		try {
+			return freePlaces() > 0;
+		} finally {
+			claimLock.unlock();
+		}
+	}
+
+	/**
+	 * Wake a producer when the number of available places changes. Subscribe before checking initial capacity
+	 * so a return between those steps cannot go unnoticed. Notifications can overlap or become stale.
+	 * Keep the callback brief. It runs on the thread changing the pool, after releasing the claim lock.
+	 *
+	 * @return the subscription to close when the producer stops
+	 */
+	@NotNull
+	public CapacitySubscription onCapacityChange(@NotNull final Runnable listener) {
+		requireNonNull(listener, "listener");
+		final Runnable registration = listener::run;
+		capacityListeners.add(registration);
+		return () -> capacityListeners.remove(registration);
+	}
+
+	/** Like {@link #onCapacityChange(Runnable)}, but only signals when more places become available. */
+	@NotNull
+	public CapacitySubscription onCapacityAvailable(@NotNull final Runnable listener) {
+		requireNonNull(listener, "listener");
+		final Runnable registration = listener::run;
+		openingListeners.add(registration);
+		return () -> openingListeners.remove(registration);
+	}
+
+	private int freePlaces() {
+		return isShuttingDown() ? 0 : available.size() + (poolConfig.getMaxPoolsize() - currentlyAllocated - pendingAllocations);
+	}
+
+	private void unlockAndSignalCapacity() {
+		final int capacity = freePlaces();
+		final int previous = lastCapacity;
+		lastCapacity = capacity;
+		claimLock.unlock();
+		if (capacity > previous) {
+			notifyListeners(openingListeners);
+		}
+		if (capacity != previous) {
+			notifyListeners(capacityListeners);
+		}
+	}
+
+	private void notifyListeners(final CopyOnWriteArrayList<Runnable> listeners) {
+		for (final Runnable listener : listeners) {
+			try {
+				listener.run();
+			} catch (RuntimeException failure) {
+				log.warn("A pool capacity listener failed", failure);
+			}
+		}
+	}
+
+	/**
+	 * Try to take a place now under an existing acquisition budget. A cluster can reconsider other members if
+	 * this returns null. Preparation of a reserved object still follows the normal timeout and cancellation rules.
+	 */
+	@Nullable
+	public PoolableObject<T> claimIfAvailable(@NotNull final AllocationContext context) throws InterruptedException {
+		return claimResource(new ClaimAttempt(null, requireNonNull(context, "context"), false), null, false);
+	}
+
+	/** Tries to take a place without waiting for availability, using the allocator's ordinary untimed callbacks. */
+	@Nullable
+	public PoolableObject<T> claimIfAvailable() throws InterruptedException {
+		return claimResource(new ClaimAttempt(WAIT_FOREVER, null, false), null, false);
 	}
 
 	/** Delegates to {@link #claim(Timeout)} with unlimited timeout. */
@@ -150,6 +234,12 @@ public class GenericObjectPool<T> {
 	@Nullable
 	private PoolableObject<T> claimResource(final ClaimAttempt attempt, final Predicate<PoolableObject<T>> predicate)
 			throws InterruptedException {
+		return claimResource(attempt, predicate, true);
+	}
+
+	@Nullable
+	private PoolableObject<T> claimResource(final ClaimAttempt attempt, final Predicate<PoolableObject<T>> predicate,
+			final boolean waitForPlace) throws InterruptedException {
 		try (ClaimAttempt ignored = attempt) {
 			while (attempt.acquire(claimLock)) {
 				final Reservation reservation;
@@ -157,11 +247,14 @@ public class GenericObjectPool<T> {
 					ensureOpenFor(attempt);
 					reservation = reserveResource(predicate);
 					if (reservation == null) {
+						if (!waitForPlace) {
+							return null;
+						}
 						attempt.prepareToWait();
 						waitingClaims.add(attempt);
 					}
 				} finally {
-					claimLock.unlock();
+					unlockAndSignalCapacity();
 				}
 				if (reservation != null) {
 					return prepareAndHandOff(reservation, attempt);
@@ -294,7 +387,7 @@ public class GenericObjectPool<T> {
 			}
 			signalAllWaitingClaimers();
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 		if (prepared != null && attempt.isControlled()) {
 			try {
@@ -371,7 +464,7 @@ public class GenericObjectPool<T> {
 			entry.setCurrentPoolStatus(PoolableObject.PoolStatus.RELEASING);
 			return true;
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 	}
 
@@ -387,7 +480,7 @@ public class GenericObjectPool<T> {
 			}
 			signalAllWaitingClaimers();
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 	}
 
@@ -410,7 +503,7 @@ public class GenericObjectPool<T> {
 			}
 			queueInvalidated(entry);
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 	}
 
@@ -517,7 +610,7 @@ public class GenericObjectPool<T> {
 				}
 			}
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 	}
 
@@ -531,7 +624,7 @@ public class GenericObjectPool<T> {
 			return !isShuttingDown() && currentlyAllocated + pendingAllocations < poolConfig.getCorePoolsize()
 					? reserveAllocation() : null;
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 	}
 
@@ -577,7 +670,7 @@ public class GenericObjectPool<T> {
 			}
 			signalAllWaitingClaimers();
 		} finally {
-			claimLock.unlock();
+			unlockAndSignalCapacity();
 		}
 	}
 
@@ -641,7 +734,7 @@ public class GenericObjectPool<T> {
 				}
 				signalAllWaitingClaimers();
 			} finally {
-				claimLock.unlock();
+				unlockAndSignalCapacity();
 			}
 			waitUntilShutDown();
 			log.info("Generic Object Pool shutdown complete");
