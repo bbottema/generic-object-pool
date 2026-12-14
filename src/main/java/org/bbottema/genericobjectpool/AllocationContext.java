@@ -26,12 +26,13 @@ public final class AllocationContext {
 	private final ClaimControl claimControl;
 	private final Object claimIdentity;
 	private final Runnable capacityWait;
+	private final boolean skipCapacityWait;
 	private final List<CancellationRegistration> registrations = new ArrayList<>();
 	private boolean handlersDetached;
 
 	@Builder(access = AccessLevel.PACKAGE, toBuilder = true)
 	private AllocationContext(final long startedAtNanos, final long timeoutNanos, final ClaimControl claimControl,
-			final Object claimIdentity, final Runnable capacityWait) {
+			final Object claimIdentity, final Runnable capacityWait, final boolean skipCapacityWait) {
 		this.startedAtNanos = startedAtNanos;
 		this.timeoutNanos = timeoutNanos;
 		this.claimControl = claimControl;
@@ -39,6 +40,7 @@ public final class AllocationContext {
 				? claimIdentity
 				: new Object();
 		this.capacityWait = capacityWait;
+		this.skipCapacityWait = skipCapacityWait;
 	}
 
 	/**
@@ -89,6 +91,29 @@ public final class AllocationContext {
 	/** Returns whether the acquisition budget has expired, independently of an explicit cancellation request. */
 	public boolean isTimedOut() {
 		return getRemainingTime(TimeUnit.NANOSECONDS) == 0;
+	}
+
+	/**
+	 * Try once for a place while keeping time to prepare a resource. For example, a caller may prefer to
+	 * try a different pool immediately if this one is full, yet allow two seconds to open a new connection.
+	 * Use this before registering cancellation actions for the next layer of the claim.
+	 *
+	 * @return a context with the same claim identity, deadline and cancellation control
+	 * @since 2.8.0
+	 */
+	public AllocationContext withoutCapacityWait() {
+		return toBuilder().skipCapacityWait(true).build();
+	}
+
+	/**
+	 * May this claim wait for another caller to return a resource? Pool integrations can check this before
+	 * waiting for capacity. Lock acquisition, allocation and validation still use the remaining time budget.
+	 *
+	 * @see #withoutCapacityWait()
+	 * @since 2.8.0
+	 */
+	public boolean isCapacityWaitAllowed() {
+		return !skipCapacityWait;
 	}
 
 	/**

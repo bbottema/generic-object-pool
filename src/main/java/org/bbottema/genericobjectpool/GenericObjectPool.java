@@ -234,7 +234,8 @@ public class GenericObjectPool<T> {
 	@Nullable
 	private PoolableObject<T> claimResource(final ClaimAttempt attempt, final Predicate<PoolableObject<T>> predicate)
 			throws InterruptedException {
-		return claimResource(attempt, predicate, true);
+		final AllocationContext context = attempt.getContext();
+		return claimResource(attempt, predicate, context == null || context.isCapacityWaitAllowed());
 	}
 
 	@Nullable

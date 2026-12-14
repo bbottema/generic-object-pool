@@ -1,5 +1,6 @@
 package org.bbottema.genericobjectpool;
 
+import org.bbottema.genericobjectpool.util.Timeout;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,6 +36,35 @@ class ControlledClaimTest {
 	@AfterEach
 	void cleanUp() throws Exception {
 		resources.close();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = {false, true})
+	void noWaitingForCapacityKeepsTheOriginalBudgetAndCancellation(final boolean matching) throws Exception {
+		final GenericObjectPool<Integer> pool = pool(0, 1, new CountingAllocator());
+		final PoolableObject<Integer> held = resources.remember(pool.claim());
+		final ClaimControl control = new ClaimControl();
+		final AtomicInteger waits = new AtomicInteger();
+		final AllocationContext original = options(control).onCapacityWait(waits::incrementAndGet).start();
+		final AllocationContext immediate = original.withoutCapacityWait().limitedTo(new Timeout(1, SECONDS));
+		assertThat(original.isCapacityWaitAllowed()).isTrue();
+		assertThat(immediate.isCapacityWaitAllowed()).isFalse();
+		assertThat(immediate.getClaimIdentity()).isSameAs(original.getClaimIdentity());
+		assertThat(immediate.getRemainingTime(NANOSECONDS)).isLessThanOrEqualTo(SECONDS.toNanos(1));
+		assertThat(claimWithContext(pool, matching, immediate)).isNull();
+		assertThat(waits).hasValue(0);
+
+		held.release();
+		final AllocationContext cancelled = options(control).start().withoutCapacityWait();
+		control.requestCancellation();
+		assertThatThrownBy(() -> claimWithContext(pool, matching, cancelled)).isInstanceOf(CancellationException.class);
+		assertThat(claimWithContext(pool, matching, ClaimOptions.withTimeout(0, SECONDS).start().withoutCapacityWait())).isNull();
+		assertThat(claimWithContext(pool, matching, ClaimOptions.withoutTimeout().start().withoutCapacityWait())).isSameAs(held);
+	}
+
+	private PoolableObject<Integer> claimWithContext(final GenericObjectPool<Integer> pool, final boolean matching,
+			final AllocationContext context) throws InterruptedException {
+		return matching ? pool.claimMatchingWithContext(ignored -> true, context) : pool.claimWithContext(context);
 	}
 
 	@ParameterizedTest

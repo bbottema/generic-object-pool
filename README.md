@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/generic-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22generic-object-pool%22)
-[![Javadocs](https://img.shields.io/badge/javadoc-2.7.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-2.8.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/b1183f7def224cd7b505b42a9a1e2b65.svg?style=flat)](https://www.codacy.com/app/b-bottema/generic-object-pool)
 
 # generic-object-pool
@@ -25,7 +25,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>generic-object-pool</artifactId>
-	<version>2.7.0</version>
+	<version>2.8.0</version>
 </dependency>
 ```
 
@@ -33,6 +33,11 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.genericobjectpool`.
 
 ## Release Notes
+
+2.8.0 (14 December 2026)
+
+- [#29](https://github.com/bbottema/generic-object-pool/issues/29) lets pool integrations carry an immediate claim through each layer using `AllocationContext.withoutCapacityWait()`. A claim can still allocate or validate an available resource within the caller's original deadline and cancellation control.
+- Java 8 and the automatic module name `org.bbottema.genericobjectpool` continue to be supported.
 
 2.7.0 (12 December 2026)
 
@@ -139,6 +144,24 @@ An allocation in progress takes a place. A failed allocation, return or invalida
 Use `claimIfAvailable()` to skip the wait for a place. The normal allocation and validation steps can still take time.
 If you are coordinating a larger operation, pass its running `AllocationContext` to `claimIfAvailable(context)`.
 A successful claim still needs release or invalidation. See [#27](https://github.com/bbottema/generic-object-pool/issues/27).
+
+When several layers share a claim, use `withoutCapacityWait()` to carry this choice through each layer.
+For example, try once for a matching resource while keeping a two-second budget for work such as validation.
+
+```java
+AllocationContext attempt = ClaimOptions.withTimeout(2, SECONDS).start().withoutCapacityWait();
+PoolableObject<Foo> matching = pool.claimMatchingWithContext(eligible, attempt);
+if (matching != null) {
+    try {
+        process(matching.getAllocatedObject());
+    } finally {
+        matching.release();
+    }
+}
+```
+
+An empty pool returns `null` immediately for a matching claim. The claim still respects cancellation and the
+original deadline. A zero total budget expires even before the pool can check for a match.
 
 #### Claim / release API
 

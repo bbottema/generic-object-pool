@@ -33,6 +33,10 @@ public final class PoolApiConsumer {
 			if (lease == null || !"controlled".equals(lease.getAllocatedObject())) {
 				throw new AssertionError("Context-aware claim failed");
 			}
+			final AllocationContext immediate = ClaimOptions.withTimeout(2, TimeUnit.SECONDS).start().withoutCapacityWait();
+			if (immediate.isCapacityWaitAllowed() || pool.claimWithContext(immediate) != null) {
+				throw new AssertionError("A full pool cannot grant an immediate claim");
+			}
 			control.requestCancellation();
 			lease.invalidate();
 			lease.getDisposalCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
