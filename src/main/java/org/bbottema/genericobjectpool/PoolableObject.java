@@ -3,12 +3,14 @@ package org.bbottema.genericobjectpool;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
+import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 
 import static lombok.AccessLevel.PACKAGE;
@@ -20,6 +22,7 @@ import static org.bbottema.genericobjectpool.PoolableObject.PoolStatus.DEALLOCAT
  *
  * @param <T> the value type
  */
+@Slf4j
 @ToString
 public class PoolableObject<T> {
 	
@@ -81,22 +84,46 @@ public class PoolableObject<T> {
 	}
 
 	/**
-	 * Completes after final deallocation returns, exceptionally if it fails. This is not claim or borrower-work
-	 * completion: a healthy {@link #release()} deliberately keeps the physical resource available for reuse.
-	 * Each call returns a detached view that cannot complete or cancel the pool's own cleanup signal.
-	 * Non-async completion handlers may run on the cleanup worker; keep them non-blocking, or use an async handler.
+	 * Use this to find out when the pool has finished disposing of this resource. A healthy {@link #release()}
+	 * keeps the resource available for reuse, so the result remains pending until final deallocation.
+	 * Each call gives you an independent view of the same success or failure. Cancelling your view or throwing
+	 * from a handler leaves other views alone. Keep handlers short and nonblocking because they can run on
+	 * the cleanup worker. Use an asynchronous handler for work that might wait.
 	 *
 	 * @since 2.5.0
 	 */
 	public CompletionStage<Void> getDisposalCompletion() {
-		return disposalCompletion.thenApply(ignored -> null);
+		final CompletableFuture<Void> view = new CompletableFuture<>();
+		disposalCompletion.whenComplete((ignored, failure) -> notifyView(view, failure));
+		return view;
+	}
+
+	private static void notifyView(final CompletableFuture<Void> view, final Throwable failure) {
+		try {
+			if (failure == null) {
+				view.complete(null);
+			} else {
+				view.completeExceptionally(failure);
+			}
+		} catch (Throwable observerFailure) {
+			// Even formatting an exception from a dependent stage can throw. Fence each view separately
+			// so CompletableFuture can continue waking the remaining observers of the private signal.
+			CallbackFailure.report(log::warn, "Could not notify a disposal observer", observerFailure);
+		}
+	}
+
+	void awaitDisposal() {
+		disposalCompletion.join();
 	}
 
 	void completeDisposal(final Throwable failure) {
 		if (failure == null) {
 			disposalCompletion.complete(null);
 		} else {
-			disposalCompletion.completeExceptionally(failure);
+			// A dependent stage normally builds CompletionException by calling failure.toString().
+			// Do not let a broken provider formatter interrupt delivery or kill the only disposal worker.
+			disposalCompletion.completeExceptionally(failure instanceof CompletionException ? failure
+					: new CompletionException("Resource disposal failed", failure));
 		}
 	}
 	

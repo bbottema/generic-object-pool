@@ -3,6 +3,24 @@ https://github.com/bbottema/generic-object-pool
 
 RELEASE NOTES generic-object-pool
 
+v2.9.0 (24 December 2026)
+
+- #30: Use tryClaim or tryClaimWithContext to distinguish a busy pool from a timeout while opening or checking a resource.
+
+- Let capacity checks read published availability while another borrower evaluates a matching predicate.
+
+- Isolate independent disposal views when an observer fails. Preserve cleanup failures even when
+  a CompletionException has no cause, including after a cancelled or timed-out claim.
+
+- Preserve the cause of failed disposal and keep cleanup available for later resources, including
+  when a callback throws an undeclared checked exception. Failed preparation and return release capacity.
+
+- Prevent a partial worker startup from opening resources or leaving a maintenance thread behind.
+- Drain on the existing disposal worker even when new threads are unavailable. Each shutdown call
+  observes that cleanup independently. Cancelling one future leaves cleanup and other waits running.
+
+- Java 8 and the automatic module name org.bbottema.genericobjectpool remain supported.
+
 v2.8.0 (14 December 2026)
 
 - #29: Carry the choice to skip capacity waiting across pool integrations with AllocationContext.withoutCapacityWait().

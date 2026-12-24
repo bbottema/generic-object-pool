@@ -8,15 +8,15 @@ import org.bbottema.genericobjectpool.util.Timeout;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.Iterator;
 import java.util.LinkedList;
+import java.util.Optional;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
-import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -24,7 +24,6 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static org.bbottema.genericobjectpool.util.ForeverTimeout.WAIT_FOREVER;
 
 @Slf4j
@@ -43,9 +42,10 @@ public class GenericObjectPool<T> {
 
 	@NotNull @Getter private final PoolConfig<T> poolConfig;
 	@NotNull @Getter private final Allocator<T> allocator;
-	@Nullable private volatile Future<Void> shutdownSequence;
+	private volatile boolean shutdownRequested;
+	private volatile boolean allocatorStopped;
+	private final CompletableFuture<Void> drained = new CompletableFuture<>();
 
-	@NotNull private final AtomicInteger currentlyDeallocating = new AtomicInteger();
 	@NotNull private final AtomicLong totalAllocated = new AtomicLong();
 	@NotNull private final AtomicLong totalClaimed = new AtomicLong();
 	// All four counts below are protected by claimLock. Reservations consume capacity before allocation starts.
@@ -55,27 +55,50 @@ public class GenericObjectPool<T> {
 	private int pendingClaims;
 	private final CopyOnWriteArrayList<Runnable> capacityListeners = new CopyOnWriteArrayList<>();
 	private final CopyOnWriteArrayList<Runnable> openingListeners = new CopyOnWriteArrayList<>();
-	private int lastCapacity;
+	// Written under claimLock when a transition commits. Selectors can read the last published
+	// count without waiting for another caller's matching predicate to return.
+	private volatile int lastCapacity;
 
 	public GenericObjectPool(final PoolConfig<T> poolConfig, @NotNull final Allocator<T> allocator) {
 		this.poolConfig = requireNonNull(poolConfig, "poolConfig");
 		this.allocator = requireNonNull(allocator, "allocator");
 		lastCapacity = poolConfig.getMaxPoolsize();
-		poolConfig.getThreadFactory().newThread(new AutoAllocator()).start();
-		poolConfig.getThreadFactory().newThread(new AutoDeallocator()).start();
+		startMaintenance();
+	}
+
+	// Either start both workers or release every started thread without touching the allocator.
+	private void startMaintenance() {
+		final CompletableFuture<Boolean> ready = new CompletableFuture<>();
+		boolean started = false;
+		try {
+			final Thread allocatorThread = maintenanceWorker(ready, new AutoAllocator());
+			final Thread disposalThread = maintenanceWorker(ready, new AutoDeallocator());
+			allocatorThread.start();
+			disposalThread.start();
+			started = true;
+		} finally {
+			ready.complete(started);
+		}
+	}
+
+	private Thread maintenanceWorker(final CompletableFuture<Boolean> ready, final Runnable work) {
+		final Thread thread = poolConfig.getThreadFactory().newThread(() -> {
+			if (ready.join()) {
+				work.run();
+			}
+		});
+		if (thread == null) {
+			throw new IllegalStateException("The pool's ThreadFactory declined to create a maintenance worker");
+		}
+		return thread;
 	}
 
 	/**
-	 * Can another caller take an idle object or start allocating one? This check leaves the pool untouched.
+	 * Can another caller take an idle object or start allocating one? This reads the last published capacity without waiting for a matching predicate.
 	 * An allocation or a health check during the actual claim can still take time or fail.
 	 */
 	public boolean hasCapacity() {
-		claimLock.lock();
-		try {
-			return freePlaces() > 0;
-		} finally {
-			claimLock.unlock();
-		}
+		return !isShuttingDown() && lastCapacity > 0;
 	}
 
 	/**
@@ -123,10 +146,47 @@ public class GenericObjectPool<T> {
 		for (final Runnable listener : listeners) {
 			try {
 				listener.run();
-			} catch (RuntimeException failure) {
-				log.warn("A pool capacity listener failed", failure);
+			} catch (Throwable failure) {
+				// Even an assertion in an observer must leave the current claim or final drain with its owner.
+				CallbackFailure.report(log::warn, "A pool capacity listener failed", failure);
 			}
 		}
+	}
+
+	/**
+	 * Try to borrow an object without waiting for another caller to return one. Use this when you can do
+	 * other work if the pool is full, but need to know if opening or checking an object took too long.
+	 * A free place can still require allocation or validation. Release or invalidate every object you receive.
+	 * If cancellation wins while another caller is choosing an object, this claim leaves the idle objects alone.
+	 *
+	 * @return the borrowed object, or an empty result only when no place was available
+	 * @throws TimeoutException if the acquisition budget expires before the object can be handed over
+	 * @throws InterruptedException if interrupted
+	 * @throws java.util.concurrent.CancellationException if cancelled
+	 * @see #claimIfAvailable(AllocationContext)
+	 */
+	@NotNull
+	public Optional<PoolableObject<T>> tryClaim(@NotNull final ClaimOptions options) throws InterruptedException, TimeoutException {
+		return tryClaimWithContext(requireNonNull(options, "options").start());
+	}
+
+	/**
+	 * Use an acquisition budget that started in another layer. The same cancellation and timeout rules as
+	 * {@link #tryClaim(ClaimOptions)} apply, including time already spent before reaching this pool.
+	 *
+	 * @return the borrowed object, or an empty result only when the pool is full
+	 * @throws TimeoutException if the shared budget expires
+	 * @throws InterruptedException if interrupted
+	 */
+	@NotNull
+	public Optional<PoolableObject<T>> tryClaimWithContext(@NotNull final AllocationContext context)
+			throws InterruptedException, TimeoutException {
+		final ClaimAttempt attempt = new ClaimAttempt(null, requireNonNull(context, "context"), false);
+		final PoolableObject<T> resource = claimResource(attempt, null, false);
+		if (resource == null && !attempt.foundFullPool()) {
+			throw new TimeoutException("The budget for borrowing a resource expired.");
+		}
+		return Optional.ofNullable(resource);
 	}
 
 	/**
@@ -245,14 +305,22 @@ public class GenericObjectPool<T> {
 			while (attempt.acquire(claimLock)) {
 				final Reservation reservation;
 				try {
+					// Cancellation or expiry can win while tryLock is returning the claim lock.
+					if (!attempt.canContinue()) {
+						return null;
+					}
 					ensureOpenFor(attempt);
-					reservation = reserveResource(predicate);
+					reservation = reserveResource(attempt, predicate);
 					if (reservation == null) {
+						if (!attempt.canContinue()) {
+							return null;
+						}
 						if (!waitForPlace) {
+							attempt.recordFullPool();
 							return null;
 						}
 						attempt.prepareToWait();
-						waitingClaims.add(attempt);
+						registerWaiter(attempt);
 					}
 				} finally {
 					unlockAndSignalCapacity();
@@ -277,15 +345,24 @@ public class GenericObjectPool<T> {
 		}
 	}
 
-	private Reservation reserveResource(final Predicate<PoolableObject<T>> predicate) {
+	private Reservation reserveResource(final ClaimAttempt attempt, final Predicate<PoolableObject<T>> predicate)
+			throws InterruptedException {
 		for (Iterator<PoolableObject<T>> iterator = available.iterator(); iterator.hasNext(); ) {
 			final PoolableObject<T> entry = iterator.next();
-			if (predicate == null || predicate.test(entry)) {
-				iterator.remove();
-				entry.setCurrentPoolStatus(PoolableObject.PoolStatus.PREPARING);
-				pendingClaims++;
-				return new Reservation(entry);
+			if (predicate != null) {
+				final boolean matches = predicate.test(entry);
+				// Leave an untouched object in the pool if the claim stopped during matching.
+				if (!attempt.canContinue()) {
+					return null;
+				}
+				if (!matches) {
+					continue;
+				}
 			}
+			iterator.remove();
+			entry.setCurrentPoolStatus(PoolableObject.PoolStatus.PREPARING);
+			pendingClaims++;
+			return new Reservation(entry);
 		}
 		return predicate == null && currentlyAllocated + pendingAllocations < poolConfig.getMaxPoolsize()
 				? reserveAllocation() : null;
@@ -297,6 +374,15 @@ public class GenericObjectPool<T> {
 		return new Reservation(null);
 	}
 
+	// Shutdown can wake waiters even while another caller is inside a matching predicate.
+	// The claim lock always comes first when both locks are needed.
+	private void registerWaiter(final ClaimAttempt attempt) throws InterruptedException {
+		synchronized (waitingClaims) {
+			ensureOpenFor(attempt);
+			waitingClaims.add(attempt);
+		}
+	}
+
 	private boolean waitForAvailability(final ClaimAttempt attempt) throws InterruptedException {
 		try {
 			final boolean signalled = attempt.awaitAvailability();
@@ -305,7 +391,9 @@ public class GenericObjectPool<T> {
 		} finally {
 			claimLock.lock();
 			try {
-				waitingClaims.remove(attempt);
+				synchronized (waitingClaims) {
+					waitingClaims.remove(attempt);
+				}
 			} finally {
 				claimLock.unlock();
 			}
@@ -324,7 +412,9 @@ public class GenericObjectPool<T> {
 				return prepared;
 			}
 			attempt.canContinue();
-		} catch (RuntimeException | Error | InterruptedException preparationFailure) {
+		} catch (Throwable preparationFailure) {
+			// A JVM callback can throw a checked exception even when the Java interface declares none.
+			// Retire the reservation before propagating it, just as for an unchecked allocation failure.
 			failure = attempt.preparationFailure(preparationFailure);
 		} finally {
 			attempt.close();
@@ -393,13 +483,15 @@ public class GenericObjectPool<T> {
 		if (prepared != null && attempt.isControlled()) {
 			try {
 				// Cleanup must settle even when interrupted. join preserves the interrupt flag.
-				prepared.getDisposalCompletion().toCompletableFuture().join();
+				prepared.awaitDisposal();
 			} catch (CompletionException cleanupFailure) {
+				final Throwable cause = cleanupFailure.getCause();
+				final Throwable disposal = cause != null ? cause : cleanupFailure;
 				if (failure == null) {
-					return cleanupFailure.getCause();
+					return disposal;
 				}
-				if (failure != cleanupFailure.getCause()) {
-					failure.addSuppressed(cleanupFailure.getCause());
+				if (failure != disposal) {
+					failure.addSuppressed(disposal);
 				}
 			}
 		}
@@ -421,11 +513,8 @@ public class GenericObjectPool<T> {
 		if (failure instanceof InterruptedException) {
 			throw (InterruptedException) failure;
 		}
-		if (failure instanceof RuntimeException) {
-			throw (RuntimeException) failure;
-		}
-		if (failure instanceof Error) {
-			throw (Error) failure;
+		if (failure != null) {
+			throw CallbackFailure.propagate(failure);
 		}
 	}
 
@@ -437,17 +526,14 @@ public class GenericObjectPool<T> {
 		allocatorLock.lock();
 		try {
 			allocator.deallocateForReuse(claimedObject.getAllocatedObject());
-		} catch (RuntimeException | Error releaseFailure) {
+		} catch (Throwable releaseFailure) {
 			failure = releaseFailure;
 		} finally {
 			allocatorLock.unlock();
 			finishRelease(claimedObject, failure);
 		}
-		if (failure instanceof RuntimeException) {
-			throw (RuntimeException) failure;
-		}
-		if (failure instanceof Error) {
-			throw (Error) failure;
+		if (failure != null) {
+			throw CallbackFailure.propagate(failure);
 		}
 	}
 
@@ -523,22 +609,35 @@ public class GenericObjectPool<T> {
 	}
 
 	/**
-	 * Stops new allocations and disposes available objects. Completes after borrowers return their objects,
-	 * outstanding preparation exits and final cleanup finishes.
+	 * Stops new claims and asks the existing disposal worker to drain the pool. You can wait for the returned
+	 * future on an independent thread. It completes after borrowers return their objects, outstanding preparation
+	 * exits and final cleanup finishes. Cancelling one caller's view leaves the pool and other callers draining.
 	 */
-	public synchronized Future<Void> shutdown() {
-		if (!isShuttingDown()) {
-			final FutureTask<Void> sequence = new FutureTask<>(new ShutdownSequence(), null);
-			shutdownSequence = sequence;
-			final ExecutorService executor = newSingleThreadExecutor(poolConfig.getThreadFactory());
-			executor.execute(sequence);
-			executor.shutdown();
+	public Future<Void> shutdown() {
+		synchronized (waitingClaims) {
+			if (!shutdownRequested) {
+				shutdownRequested = true;
+				signalAllWaitingClaimers();
+				wakeDisposalWorker();
+			}
 		}
-		return shutdownSequence;
+		return drained.thenApply(ignored -> null);
+	}
+
+	private void wakeDisposalWorker() {
+		// If a queue transition already holds this lock, the worker will see
+		// shutdown on its next pass or at the end of its bounded condition wait.
+		if (deallocateLock.tryLock()) {
+			try {
+				objectWaitingForDeallocation.signal();
+			} finally {
+				deallocateLock.unlock();
+			}
+		}
 	}
 
 	private boolean isShuttingDown() {
-		return shutdownSequence != null;
+		return shutdownRequested;
 	}
 
 	/** Gets the live allocation size, including preparation but excluding reservations and queued disposal. */
@@ -575,7 +674,6 @@ public class GenericObjectPool<T> {
 			if (waitingForDeallocation.isEmpty()) {
 				return null;
 			}
-			currentlyDeallocating.incrementAndGet();
 			return waitingForDeallocation.removeFirst();
 		} catch (InterruptedException interrupted) {
 			Thread.currentThread().interrupt();
@@ -589,14 +687,22 @@ public class GenericObjectPool<T> {
 		Throwable failure = null;
 		try {
 			allocator.deallocate(entry.getAllocatedObject());
-		} catch (RuntimeException | Error cleanupFailure) {
+		} catch (Throwable cleanupFailure) {
 			failure = cleanupFailure;
-			log.error("Error deallocating an object already removed from the pool", cleanupFailure);
+			CallbackFailure.report(log::error, "Error deallocating an object already removed from the pool", cleanupFailure);
 		} finally {
 			entry.dereferenceObject();
 			entry.setCurrentPoolStatus(PoolableObject.PoolStatus.DEALLOCATED);
 			entry.completeDisposal(failure);
-			currentlyDeallocating.decrementAndGet();
+		}
+	}
+
+	private void expireIdleObjects() {
+		try {
+			scheduleDeallocations();
+		} catch (Throwable failure) {
+			// A broken expiration policy must leave the disposal worker available for shutdown.
+			CallbackFailure.report(log::warn, "Expiration check failed. The pool will check again on its next maintenance pass.", failure);
 		}
 	}
 
@@ -637,8 +743,8 @@ public class GenericObjectPool<T> {
 			if (!isShuttingDown() && backgroundAllocationAllowed()) {
 				entry = new PoolableObject<>(this, requireNonNull(allocator.allocate(), "Allocated resource"));
 			}
-		} catch (RuntimeException failure) {
-			log.error("Unable to replenish the core pool; will retry", failure);
+		} catch (Throwable failure) {
+			CallbackFailure.report(log::error, "Unable to replenish the core pool. Will retry.", failure);
 		} finally {
 			allocatorLock.unlock();
 			publishCoreAllocation(reservation, entry);
@@ -651,9 +757,9 @@ public class GenericObjectPool<T> {
 		}
 		try {
 			return allocator.isBackgroundAllocationAllowed();
-		} catch (RuntimeException failure) {
+		} catch (Throwable failure) {
 			// A broken integration hook must not terminate the maintenance worker or leak a reservation.
-			log.error("Unable to check permission for background allocation; deferring replenishment", failure);
+			CallbackFailure.report(log::error, "Unable to check permission for background allocation. Deferring replenishment.", failure);
 			return false;
 		}
 	}
@@ -675,11 +781,6 @@ public class GenericObjectPool<T> {
 		}
 	}
 
-	private boolean maintenanceNeeded() {
-		final Future<Void> sequence = shutdownSequence;
-		return sequence == null || !sequence.isDone();
-	}
-
 	private void signalAllWaitingClaimers() {
 		for (ClaimAttempt attempt : waitingClaims) {
 			attempt.signal();
@@ -698,16 +799,17 @@ public class GenericObjectPool<T> {
 	private final class AutoDeallocator implements Runnable {
 		@Override
 		public void run() {
-			while (maintenanceNeeded()) {
+			while (!isShuttingDown()) {
 				final boolean expires = poolConfig.getExpirationPolicy() != ExpirationPolicy.NeverExpirePolicy.getInstance();
 				final PoolableObject<T> entry = takeForDisposal(!expires);
 				if (entry != null) {
 					disposeResource(entry);
 				} else if (expires) {
-					scheduleDeallocations();
+					expireIdleObjects();
 				}
 				SleepUtil.sleep(isShuttingDown() ? 0 : entry != null ? 50 : expires ? 10 : 0);
 			}
+			drainPool();
 		}
 	}
 
@@ -715,51 +817,62 @@ public class GenericObjectPool<T> {
 	private final class AutoAllocator implements Runnable {
 		@Override
 		public void run() {
-			while (maintenanceNeeded()) {
-				final Reservation reservation = reserveCoreAllocation();
-				if (reservation != null) {
-					replenishCore(reservation);
+			try {
+				while (!isShuttingDown()) {
+					final Reservation reservation = reserveCoreAllocation();
+					if (reservation != null) {
+						replenishCore(reservation);
+					}
+					if (!isShuttingDown()) {
+						SleepUtil.sleep(5);
+					}
 				}
-				SleepUtil.sleep(5);
+			} finally {
+				// Even the permission check before reservation can still be in application code.
+				allocatorStopped = true;
 			}
 		}
 	}
 
-	private final class ShutdownSequence implements Runnable {
-		@Override
-		public void run() {
-			claimLock.lock();
-			try {
-				while (!available.isEmpty()) {
-					queueInvalidated(available.removeFirst());
-				}
-				signalAllWaitingClaimers();
-			} finally {
-				unlockAndSignalCapacity();
+	private void drainPool() {
+		claimLock.lock();
+		try {
+			while (!available.isEmpty()) {
+				queueInvalidated(available.removeFirst());
 			}
-			waitUntilShutDown();
-			log.info("Generic Object Pool shutdown complete");
+		} finally {
+			unlockAndSignalCapacity();
 		}
+		waitUntilShutDown();
+		drained.complete(null);
+		log.info("Generic Object Pool shutdown complete");
+	}
 
-		private void waitUntilShutDown() {
-			while (hasOutstandingWork()) {
+	// Only the disposal worker can reach this loop. Each provider call and its
+	// completion callbacks have returned before the next check for an empty pool.
+	private void waitUntilShutDown() {
+		while (hasOutstandingWork()) {
+			final PoolableObject<T> entry = takeForDisposal(false);
+			if (entry == null) {
 				SleepUtil.sleep(10);
+			} else {
+				disposeResource(entry);
 			}
 		}
+	}
 
-		private boolean hasOutstandingWork() {
-			claimLock.lock();
+	private boolean hasOutstandingWork() {
+		claimLock.lock();
+		try {
+			deallocateLock.lock();
 			try {
-				deallocateLock.lock();
-				try {
-					return currentlyAllocated > 0 || pendingClaims > 0 || currentlyDeallocating.get() > 0
-							|| !waitingClaims.isEmpty() || !waitingForDeallocation.isEmpty();
-				} finally {
-					deallocateLock.unlock();
-				}
+				return !allocatorStopped || currentlyAllocated > 0 || pendingClaims > 0
+						|| !waitingClaims.isEmpty() || !waitingForDeallocation.isEmpty();
 			} finally {
-				claimLock.unlock();
+				deallocateLock.unlock();
 			}
+		} finally {
+			claimLock.unlock();
 		}
 	}
 }

@@ -60,8 +60,8 @@ public final class AllocationContext {
 		if (capacityWait != null) {
 			try {
 				capacityWait.run();
-			} catch (RuntimeException failure) {
-				org.slf4j.LoggerFactory.getLogger(AllocationContext.class).warn("Capacity wait observation failed", failure);
+			} catch (Throwable failure) {
+				CallbackFailure.report(org.slf4j.LoggerFactory.getLogger(AllocationContext.class)::warn, "Capacity wait observation failed", failure);
 			}
 		}
 	}

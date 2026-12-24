@@ -5,6 +5,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -16,6 +17,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -28,10 +30,44 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.bbottema.genericobjectpool.PoolTestResources.await;
 import static org.bbottema.genericobjectpool.PoolTestResources.result;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 class ControlledClaimTest {
 
 	private final PoolTestResources resources = new PoolTestResources();
+
+	@Test
+	void tryClaimDistinguishesBusyFromExpiredAndReturnsARealLease() throws Exception {
+		final GenericObjectPool<Integer> pool = pool(0, 1, new CountingAllocator());
+		final AtomicInteger waits = new AtomicInteger();
+		final ClaimOptions options = ClaimOptions.withTimeout(5, SECONDS).onCapacityWait(waits::incrementAndGet);
+		final PoolableObject<Integer> held = pool.tryClaim(options).get();
+		try {
+			assertThat(pool.tryClaim(options)).isEmpty();
+			assertThat(waits.get()).isZero();
+			assertThatThrownBy(() -> pool.tryClaim(ClaimOptions.withTimeout(0, SECONDS)))
+					.isInstanceOf(java.util.concurrent.TimeoutException.class);
+			assertThat(pool.claimIfAvailable(ClaimOptions.withTimeout(0, SECONDS).start())).isNull();
+		} finally {
+			held.release();
+		}
+		final PoolableObject<Integer> next = resources.remember(pool.tryClaimWithContext(options.start()).get());
+		assertThat(next.getAllocatedObject()).isSameAs(held.getAllocatedObject());
+	}
+
+	@Test
+	void tryClaimHonorsCancellationAndPropagatesAllocationFailure() throws Exception {
+		final ClaimControl cancelled = new ClaimControl();
+		cancelled.requestCancellation();
+		final RuntimeException failure = new IllegalStateException("opening failed");
+		final GenericObjectPool<Integer> pool = pool(0, 1, new Allocator<Integer>() {
+			@Override public Integer allocate() { throw failure; }
+		});
+		assertThatThrownBy(() -> pool.tryClaim(options(cancelled))).isInstanceOf(CancellationException.class);
+		assertThatThrownBy(() -> pool.tryClaim(ClaimOptions.withoutTimeout())).isSameAs(failure);
+		assertThat(pool.hasCapacity()).isTrue();
+	}
 
 	@AfterEach
 	void cleanUp() throws Exception {
@@ -96,6 +132,70 @@ class ControlledClaimTest {
 		assertThat(survivor.isDone()).isFalse();
 		held.release();
 		assertThat(result(survivor)).isSameAs(held);
+	}
+
+	@ParameterizedTest
+	@CsvSource({"true,true", "true,false", "false,true", "false,false"})
+	void stopDuringLockHandoffPrecedesBothBusyAndReuse(final boolean cancel, final boolean take) throws Exception {
+		final CountingAllocator allocator = new CountingAllocator();
+		final GenericObjectPool<Integer> pool = pool(0, 1, allocator);
+		final PoolableObject<Integer> idle = pool.claim();
+		idle.release();
+		final ClaimControl stop = new ClaimControl();
+		final AllocationContext budget = spy(options(stop).start());
+		final AtomicBoolean expired = new AtomicBoolean();
+		final CountDownLatch inspected = new CountDownLatch(1);
+		final CountDownLatch handoff = new CountDownLatch(1);
+
+		// Freeze the timed lock attempt after the claimant sampled its budget. The competing
+		// predicate can now finish without having to beat the pool's short polling interval.
+		doAnswer(call -> expired.get()).when(budget).isTimedOut();
+		doAnswer(call -> {
+			final long remaining = (long) call.callRealMethod();
+			inspected.countDown();
+			awaitLatch(handoff);
+			return remaining;
+		}).when(budget).getRemainingTime(NANOSECONDS);
+		final CountDownLatch enter = new CountDownLatch(1);
+		final Future<?> pending = resources.workers.submit(() -> {
+			awaitLatch(enter);
+			return pool.tryClaimWithContext(budget).map(resources::remember);
+		});
+		try {
+			resources.remember(pool.claimMatching(entry -> {
+				enter.countDown();
+				awaitLatch(inspected);
+				if (cancel) {
+					stop.requestCancellation();
+				} else {
+					expired.set(true);
+				}
+				return take;
+			}, 0, NANOSECONDS));
+		} finally {
+			handoff.countDown();
+		}
+		assertThatThrownBy(() -> result(pending)).hasCauseInstanceOf(cancel ? CancellationException.class : TimeoutException.class);
+		if (take) {
+			idle.release();
+		}
+		assertThat(resources.remember(pool.claim())).isSameAs(idle);
+		assertThat(allocator.created).hasValue(1);
+		assertThat(allocator.disposed).hasValue(0);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = {true, false})
+	void cancellationDuringMatchingLeavesTheEntryAlone(final boolean matches) throws Exception {
+		final GenericObjectPool<Integer> pool = pool(0, 1, new CountingAllocator());
+		final PoolableObject<Integer> idle = pool.claim();
+		idle.release();
+		final ClaimControl stop = new ClaimControl();
+		assertThatThrownBy(() -> pool.claimMatchingWithContext(entry -> {
+			stop.requestCancellation();
+			return matches;
+		}, options(stop).start().withoutCapacityWait())).isInstanceOf(CancellationException.class);
+		assertThat(resources.remember(pool.claim())).isSameAs(idle);
 	}
 
 	@Test
@@ -459,6 +559,15 @@ class ControlledClaimTest {
 	@ParameterizedTest
 	@ValueSource(booleans = {false, true})
 	void lateAllocationCannotEscapeAfterTimeoutOrInterruption(final boolean interrupt) throws Exception {
+		checkLateAllocation(interrupt, false);
+	}
+
+	@Test
+	void expiryDuringImmediateAllocationDisposesTheObjectAndReportsATimeout() throws Exception {
+		checkLateAllocation(false, true);
+	}
+
+	private void checkLateAllocation(final boolean interrupt, final boolean immediate) throws Exception {
 		final CountDownLatch entered = new CountDownLatch(1);
 		final CountDownLatch finish = new CountDownLatch(1);
 		final AtomicReference<AllocationContext> context = new AtomicReference<>();
@@ -486,7 +595,8 @@ class ControlledClaimTest {
 		try {
 			final Future<?> pending = resources.workers.submit(() -> {
 				worker.set(Thread.currentThread());
-				return pool.claim(ClaimOptions.withTimeout(interrupt ? 5000 : 80, MILLISECONDS));
+				final ClaimOptions options = ClaimOptions.withTimeout(interrupt ? 5000 : 80, MILLISECONDS);
+				return immediate ? pool.tryClaim(options) : pool.claim(options);
 			});
 			awaitLatch(entered);
 			if (interrupt) {
@@ -497,6 +607,8 @@ class ControlledClaimTest {
 			finish.countDown();
 			if (interrupt) {
 				assertThatThrownBy(() -> result(pending)).hasCauseInstanceOf(InterruptedException.class);
+			} else if (immediate) {
+				assertThatThrownBy(() -> result(pending)).hasCauseInstanceOf(java.util.concurrent.TimeoutException.class);
 			} else {
 				assertThat(result(pending)).isNull();
 			}

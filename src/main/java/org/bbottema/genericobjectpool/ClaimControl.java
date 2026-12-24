@@ -82,8 +82,8 @@ public final class ClaimControl {
 				active = false;
 				try {
 					action.run();
-				} catch (RuntimeException failure) {
-					LOGGER.warn("Ignoring a failed claim cancellation handler", failure);
+				} catch (Throwable failure) {
+					CallbackFailure.report(LOGGER::warn, "Ignoring a failed claim cancellation handler", failure);
 				}
 			}
 		}

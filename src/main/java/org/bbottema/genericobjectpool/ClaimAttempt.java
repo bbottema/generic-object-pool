@@ -17,6 +17,7 @@ final class ClaimAttempt implements AutoCloseable {
 	private final long startedAtNanos = System.nanoTime();
 	private final Semaphore wakeUp = new Semaphore(0);
 	private boolean waited;
+	private boolean full;
 
 	ClaimAttempt(final Timeout legacyTimeout, final AllocationContext context, final boolean matching) {
 		this.legacyTimeout = legacyTimeout;
@@ -33,6 +34,15 @@ final class ClaimAttempt implements AutoCloseable {
 
 	boolean isControlled() {
 		return context != null;
+	}
+
+	// Capture the reason under the claim lock. A return or expiry after unlocking cannot change this decision.
+	void recordFullPool() {
+		full = true;
+	}
+
+	boolean foundFullPool() {
+		return full;
 	}
 
 	boolean hasWaited() {

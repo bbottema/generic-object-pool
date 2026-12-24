@@ -3,13 +3,51 @@ package org.bbottema.genericobjectpool;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CapacityTest {
+    @Test
+    void checkingCapacityDoesNotWaitForAnotherCallersMatchingPredicate() throws Exception {
+        final GenericObjectPool<Integer> pool = new GenericObjectPool<>(PoolConfig.<Integer>builder()
+                .maxPoolsize(1).corePoolsize(0).build(), new Allocator<Integer>() {
+            @Override public Integer allocate() { return 1; }
+        });
+        final CountDownLatch matching = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final ExecutorService callers = Executors.newFixedThreadPool(2);
+        try {
+            pool.claim().release();
+            final Future<PoolableObject<Integer>> claim = callers.submit(() -> pool.claimMatching(candidate -> {
+                matching.countDown();
+                try {
+                    assertThat(resume.await(5, SECONDS)).isTrue();
+                    return true;
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }, 10, SECONDS));
+            try {
+                assertThat(matching.await(2, SECONDS)).isTrue();
+                assertThat(callers.submit(pool::hasCapacity).get(2, SECONDS)).isTrue();
+            } finally {
+                resume.countDown();
+                final PoolableObject<Integer> held = claim.get(2, SECONDS);
+                assertThat(pool.hasCapacity()).isFalse();
+                held.release();
+            }
+            assertThat(pool.hasCapacity()).isTrue();
+        } finally {
+            callers.shutdownNow();
+            pool.shutdown().get(5, SECONDS);
+        }
+    }
+
     @Test
     void failedAllocationAndOrdinaryReleaseBothRestoreCapacity() throws Exception {
         final AtomicInteger attempts = new AtomicInteger();
@@ -53,7 +91,7 @@ class CapacityTest {
                 }
             }
         });
-        final java.util.concurrent.ExecutorService worker = Executors.newSingleThreadExecutor();
+        final ExecutorService worker = Executors.newSingleThreadExecutor();
         final AtomicInteger signals = new AtomicInteger();
         try {
             final AtomicInteger openings = new AtomicInteger();
@@ -61,7 +99,7 @@ class CapacityTest {
                  AutoCloseable opening = pool.onCapacityAvailable(openings::incrementAndGet)) {
                 assertThat(pool.hasCapacity()).isTrue();
                 assertThat(allocating.getCount()).isOne();
-                final java.util.concurrent.Future<PoolableObject<Integer>> claim = worker.submit(() -> pool.claim());
+                final Future<PoolableObject<Integer>> claim = worker.submit(() -> pool.claim());
                 assertThat(allocating.await(3, SECONDS)).isTrue();
                 assertThat(pool.hasCapacity()).isFalse();
                 assertThat(openings.get()).isZero();

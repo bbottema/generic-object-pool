@@ -24,9 +24,11 @@ public class PoolConfig<T> {
 	 */
 	private final int corePoolsize;
 	/**
-	 * Optional custom thread factory, in case you nee dto manager your own thread production.
+	 * Use this to control how the pool creates its maintenance threads. The factory should return a new,
+	 * unstarted thread for each task. The default is {@link Executors#defaultThreadFactory()}.
 	 * <p>
-	 * It will be used instead of {@link Executors#defaultThreadFactory()} to create the auto allocator/deallocater thread (auto allocates if if core size > 0).
+	 * The pool starts one worker for automatic top-up and one for expiration and disposal.
+	 * Both must start successfully before top-up can open a resource. The disposal worker also drains the pool.
 	 */
 	@NotNull private final ThreadFactory threadFactory;
 	@NotNull private final ExpirationPolicy<T> expirationPolicy;

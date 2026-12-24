@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/generic-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22generic-object-pool%22)
-[![Javadocs](https://img.shields.io/badge/javadoc-2.8.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-2.9.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/b1183f7def224cd7b505b42a9a1e2b65.svg?style=flat)](https://www.codacy.com/app/b-bottema/generic-object-pool)
 
 # generic-object-pool
@@ -25,7 +25,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>generic-object-pool</artifactId>
-	<version>2.8.0</version>
+	<version>2.9.0</version>
 </dependency>
 ```
 
@@ -33,6 +33,13 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.genericobjectpool`.
 
 ## Release Notes
+
+2.9.0 (24 December 2026)
+
+- [#30](https://github.com/bbottema/generic-object-pool/issues/30) adds the immediate claim methods. Use `tryClaim` to distinguish a busy pool from a timeout while opening or checking a resource.
+
+- Start both maintenance workers before the pool opens resources. A failed startup releases any worker already started.
+- Shutdown uses the existing disposal worker. Each caller gets a separate future, so cancelling a wait leaves cleanup running.
 
 2.8.0 (14 December 2026)
 
@@ -133,6 +140,9 @@ try (CapacitySubscription changes = pool.onCapacityChange(dispatcher::wakeUp)) {
 }
 ```
 
+The check reads the latest published number of places. A matching predicate running on another thread
+can still take the last place before you claim it. The check itself never waits for that predicate.
+
 The example's dispatcher belongs to your application. Its wake-up should be quick. A change can mean that capacity fell,
 and another producer may have taken the last place. Recheck before fetching work. Closing the subscription detaches it.
 
@@ -141,6 +151,32 @@ Use `onCapacityAvailable` to hear only about openings. If you also need to measu
 outside pool locks and may repeat if another caller wins after a wake-up.
 
 An allocation in progress takes a place. A failed allocation, return or invalidation can make room again.
+#### Keep working when every client is busy
+
+Suppose a thumbnail worker can prepare the next image while all rendering clients are occupied.
+If a client takes too long to open, the worker should report a timeout. Use `tryClaim` when that difference matters.
+
+```java
+Optional<PoolableObject<RenderClient>> client = clients.tryClaim(ClaimOptions.withTimeout(2, SECONDS));
+if (client.isPresent()) {
+    PoolableObject<RenderClient> lease = client.get();
+    try {
+        lease.getAllocatedObject().render(image);
+    } finally {
+        lease.release();
+    }
+} else {
+    prepareNextImage();
+}
+```
+
+An empty result tells you the pool was full at the instant of the claim. The two seconds are available for work
+such as opening and validating a client. Expiry throws `java.util.concurrent.TimeoutException`. Cancellation and
+allocator failures still reach the caller. If your job stops while another caller is choosing an object,
+the pool leaves any unused object available for the next job. If another layer already started the clock, use `tryClaimWithContext(context)`.
+
+#### Skip a capacity wait
+
 Use `claimIfAvailable()` to skip the wait for a place. The normal allocation and validation steps can still take time.
 If you are coordinating a larger operation, pass its running `AllocationContext` to `claimIfAvailable(context)`.
 A successful claim still needs release or invalidation. See [#27](https://github.com/bbottema/generic-object-pool/issues/27).
@@ -262,18 +298,28 @@ exception after cancellation was requested is retained as the cause of `Cancella
 `invalidate()` still only schedules cleanup. If physical disposal matters, use
 `resource.getDisposalCompletion().toCompletableFuture().get()`. A healthy `release()` does not complete this stage;
 the resource is still reusable. Each returned stage is detached from the pool's internal signal. Keep non-async stage
-callbacks short because they can run on the cleanup worker.
+callbacks short because they can run on the cleanup worker. Ask for a separate view for each independent
+observer. If one observer throws, other views still receive the outcome and the worker can dispose of the
+next resource. Your application remains responsible for the stages it attaches to its own view.
+
+If a deallocator throws, its resource's completion carries the cause. The worker continues with
+the other resources. A failed capacity notification cannot prevent the next listener from running.
+If an allocator written in another JVM language throws a checked exception outside the claim or
+return contract, the pool retires its reservation and reports the cause through an `IllegalStateException`.
 
 #### Shutting down a pool
+
+Call `shutdown()` when you finish using the pool. Return any objects you still hold before waiting.
+The pool wakes waiting borrowers immediately and uses its disposal worker to finish cleanup. It can
+drain even if the thread factory can no longer supply another thread. Cancelling one caller's future
+only stops that wait. Another call observes the same cleanup through a fresh future.
 
 ```java
 Future<?> shutdownSequence = pool.shutdown();
 
-// wait for shutdown to complete
-shutdownSequence.get();
-// until timeout
+// Wait on the application thread after returning the last borrowed object.
 shutdownSequence.get(10, TimeUnit.SECONDS);
-````
+```
 
 #### Creating your objects
 
@@ -345,9 +391,13 @@ metrics.getTotalClaimed(); // total number of claims during pool's existence
 
 For idle maintenance, `PoolableObject#idleAgeMs()` reports how long an object has been available for claiming. It returns 0 while the object is claimed.
 
-If for some reason you need to have more control over how threads are created, you can provide you own ThreadFactory:
+To name or configure the pool's two maintenance threads, supply a `ThreadFactory`.
+Return a fresh, unstarted thread for each task. The pool starts both before allowing automatic
+allocation. If either worker cannot start, construction fails and any started worker exits.
+
 ```java
-PoolConfig<Foo> poolConfig = PoolConfig.<AtomicReference<Integer>>builder()
+PoolConfig<Foo> poolConfig = PoolConfig.<Foo>builder()
+   .maxPoolsize(4)
    .threadFactory(new MyCustomThreadFactory())
    .build();
 ```
