@@ -721,15 +721,27 @@ public class GenericObjectPool<T> {
 		}
 	}
 
+	private boolean needsCoreAllocation() {
+		// Called with claimLock held so the allocated and pending counts agree.
+		return !isShuttingDown() && currentlyAllocated + pendingAllocations < poolConfig.getCorePoolsize();
+	}
+
 	private Reservation reserveCoreAllocation() {
+		claimLock.lock();
+		try {
+			if (!needsCoreAllocation()) {
+				return null;
+			}
+		} finally {
+			claimLock.unlock();
+		}
 		// A declined maintenance attempt must not occupy capacity needed by an explicit claim.
 		if (!backgroundAllocationAllowed()) {
 			return null;
 		}
 		claimLock.lock();
 		try {
-			return !isShuttingDown() && currentlyAllocated + pendingAllocations < poolConfig.getCorePoolsize()
-					? reserveAllocation() : null;
+			return needsCoreAllocation() ? reserveAllocation() : null;
 		} finally {
 			unlockAndSignalCapacity();
 		}

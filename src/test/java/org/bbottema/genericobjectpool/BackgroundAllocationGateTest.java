@@ -3,6 +3,8 @@ package org.bbottema.genericobjectpool;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -66,6 +68,100 @@ class BackgroundAllocationGateTest {
             claimed.release();
         } finally {
             pool.shutdown().get(5, SECONDS);
+        }
+    }
+
+    @Test
+    void zeroCoreSizeDoesNotAskPermission() throws Exception {
+        final GateAllocator allocator = new GateAllocator();
+        final AtomicReference<Thread> worker = new AtomicReference<>();
+        final GenericObjectPool<Integer> pool = new GenericObjectPool<>(PoolConfig.<Integer>builder()
+                .corePoolsize(0).maxPoolsize(1).threadFactory(task -> {
+                    final Thread thread = new Thread(task);
+                    worker.compareAndSet(null, thread);
+                    return thread;
+                }).build(), allocator);
+        try {
+            // Wait for the maintenance worker to reach its post-pass sleep.
+            await("maintenance pass", () -> worker.get().getState() == Thread.State.TIMED_WAITING);
+            assertThat(allocator.checked.getCount()).isEqualTo(1);
+        } finally {
+            pool.shutdown().get(5, SECONDS);
+        }
+    }
+
+    @Test
+    void fullCoreSizeDoesNotAskPermissionAgain() throws Exception {
+        final AtomicInteger checks = new AtomicInteger();
+        final CountDownLatch unexpectedCheck = new CountDownLatch(1);
+        final GenericObjectPool<Integer> pool = pool(new GateAllocator() {
+            @Override public boolean isBackgroundAllocationAllowed() {
+                if (checks.incrementAndGet() > 2) {
+                    unexpectedCheck.countDown();
+                }
+                return true;
+            }
+        });
+        try {
+            await("core replenished", () -> pool.getPoolMetrics().getCurrentlyAllocated() == 1);
+            assertThat(unexpectedCheck.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(checks).hasValue(2);
+        } finally {
+            pool.shutdown().get(5, SECONDS);
+        }
+    }
+
+    @Test
+    void foregroundPendingAllocationFillsCoreDemandWhileGateIsBeingChecked() throws Exception {
+        final CountDownLatch checking = new CountDownLatch(1);
+        final CountDownLatch finishCheck = new CountDownLatch(1);
+        final CountDownLatch allocating = new CountDownLatch(1);
+        final CountDownLatch finishAllocation = new CountDownLatch(1);
+        final AtomicInteger checks = new AtomicInteger();
+        final CountDownLatch unexpectedCheck = new CountDownLatch(1);
+        try (PoolTestResources resources = new PoolTestResources()) {
+            final GenericObjectPool<Integer> pool = resources.pool(
+                    PoolConfig.<Integer>builder().corePoolsize(1).maxPoolsize(2).build(), new Allocator<Integer>() {
+                        @Override public boolean isBackgroundAllocationAllowed() {
+                            if (checks.incrementAndGet() == 1) {
+                                checking.countDown();
+                                waitFor(finishCheck);
+                            } else {
+                                unexpectedCheck.countDown();
+                            }
+                            return true;
+                        }
+
+                        @Override public Integer allocate() {
+                            allocating.countDown();
+                            waitFor(finishAllocation);
+                            return 1;
+                        }
+                    });
+            try {
+                assertThat(checking.await(5, SECONDS)).isTrue();
+                final Future<PoolableObject<Integer>> claim = resources.workers.submit(() -> resources.remember(pool.claim()));
+                assertThat(allocating.await(5, SECONDS)).isTrue();
+                finishCheck.countDown();
+                assertThat(unexpectedCheck.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)).isFalse();
+                finishAllocation.countDown();
+                assertThat(claim.get(5, SECONDS)).isNotNull();
+                assertThat(pool.getPoolMetrics().getCurrentlyAllocated()).isEqualTo(1);
+            } finally {
+                finishCheck.countDown();
+                finishAllocation.countDown();
+            }
+        }
+    }
+
+    private static void waitFor(final CountDownLatch latch) {
+        try {
+            if (!latch.await(5, SECONDS)) {
+                throw new AssertionError("timed out waiting for test");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
         }
     }
 

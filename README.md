@@ -121,8 +121,9 @@ The numbers are example pool sizes, not limits supplied by the library. With no 
 automatic top-up to pause. Returning `false` is not an allocation error and keeps no pool capacity reserved. Existing
 resources, expiration and disposal continue normally; an allocation already underway may still finish.
 
-Keep the check quick and thread-safe: the maintenance worker polls it outside pool bookkeeping locks and checks again
-immediately before creating a resource. A runtime exception in the check is logged and postpones top-up. This is not a
+Keep the check quick and thread-safe: when the core pool needs another resource, the maintenance worker checks permission
+outside pool bookkeeping locks and again immediately before creating a resource. If allocated and pending resources
+already meet the core size, the worker skips the check. A runtime exception in the check is logged and postpones top-up. This is not a
 circuit breaker for explicit claims, and it does not schedule retries or detect service recovery for you. Existing allocators
 need no changes: the default returns `true`. This API is available from 2.6.0.
 
