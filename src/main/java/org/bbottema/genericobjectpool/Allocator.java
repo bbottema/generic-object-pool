@@ -20,8 +20,9 @@ public abstract class Allocator<T> {
 	 * It does not report an allocation failure or keep capacity reserved. Existing resources remain usable;
 	 * explicit claims can still create resources when needed. Expiration and disposal continue normally.
 	 * <p>
-	 * Keep this method fast and thread-safe. The maintenance worker polls it outside pool bookkeeping locks and
-	 * checks again immediately before allocation. An allocation already in progress may still complete after
+	 * Keep this method fast and thread-safe. When the core pool needs another resource, the maintenance worker
+	 * checks permission outside pool bookkeeping locks, then checks again immediately before allocation.
+	 * No permission check is needed while allocated and pending resources already meet the core size. An allocation already in progress may still complete after
 	 * permission changes. The pool does not schedule recovery attempts or decide when to resume; the default
 	 * returns {@code true}, preserving automatic top-up for existing allocators.
 	 *
