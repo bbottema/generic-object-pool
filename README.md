@@ -1,6 +1,6 @@
 [![APACHE v2 License](https://img.shields.io/badge/license-apachev2-blue.svg?style=flat)](LICENSE-2.0.txt) 
 [![Latest Release](https://img.shields.io/maven-central/v/com.github.bbottema/generic-object-pool.svg?style=flat)](http://search.maven.org/#search%7Cgav%7C1%7Cg%3A%22com.github.bbottema%22%20AND%20a%3A%22generic-object-pool%22)
-[![Javadocs](https://img.shields.io/badge/javadoc-2.9.0-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
+[![Javadocs](https://img.shields.io/badge/javadoc-2.9.1-brightgreen.svg?color=brightgreen)](https://www.javadoc.io/doc/com.github.bbottema/generic-object-pool)
 [![Codacy](https://img.shields.io/codacy/grade/b1183f7def224cd7b505b42a9a1e2b65.svg?style=flat)](https://www.codacy.com/app/b-bottema/generic-object-pool)
 
 # generic-object-pool
@@ -25,7 +25,7 @@ Maven Dependency Setup
 <dependency>
 	<groupId>com.github.bbottema</groupId>
 	<artifactId>generic-object-pool</artifactId>
-	<version>2.9.0</version>
+	<version>2.9.1</version>
 </dependency>
 ```
 
@@ -33,6 +33,11 @@ For JPMS applications, the published JAR declares the stable automatic module na
 `org.bbottema.genericobjectpool`.
 
 ## Release Notes
+
+2.9.1 (2 January 2027)
+
+- If your pool keeps two connections warm and both are ready, the worker now stops asking your application every few milliseconds whether it may open another one. [#31](https://github.com/bbottema/generic-object-pool/issues/31) also covers connections being opened and pools with a zero core size.
+- A borrower can fill a gap while the first permission check runs. If shutdown starts during either check, the worker lets the check finish and skips the allocation.
 
 2.9.0 (24 December 2026)
 
@@ -121,8 +126,11 @@ The numbers are example pool sizes, not limits supplied by the library. With no 
 automatic top-up to pause. Returning `false` is not an allocation error and keeps no pool capacity reserved. Existing
 resources, expiration and disposal continue normally; an allocation already underway may still finish.
 
-Keep the check quick and thread-safe: the maintenance worker polls it outside pool bookkeeping locks and checks again
-immediately before creating a resource. A runtime exception in the check is logged and postpones top-up. This is not a
+With the settings above, two existing connections or one connection and one pending allocation already cover the
+target. The worker leaves your callback alone until a gap appears. While you decide, a borrower can still fill
+that gap. If space is still needed, the worker reserves it and asks again just before creating the resource.
+
+Keep the check quick and thread-safe. A runtime exception in the check is logged and postpones top-up. This is not a
 circuit breaker for explicit claims, and it does not schedule retries or detect service recovery for you. Existing allocators
 need no changes: the default returns `true`. This API is available from 2.6.0.
 

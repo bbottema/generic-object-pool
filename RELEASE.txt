@@ -3,6 +3,15 @@ https://github.com/bbottema/generic-object-pool
 
 RELEASE NOTES generic-object-pool
 
+v2.9.1 (2 January 2027)
+
+- If your pool keeps two connections warm and both are ready, the worker no longer asks your application
+  every few milliseconds whether it may open another connection (#31). Pending allocations count toward
+  the target, and a zero core size skips background permission checks altogether.
+- A borrower can fill a gap during the first permission check. The worker checks demand again before
+  reserving space. If shutdown starts during either check, the worker waits for it to finish and skips allocation.
+- The public API, Java 8 baseline and automatic module name org.bbottema.genericobjectpool are unchanged.
+
 v2.9.0 (24 December 2026)
 
 - #30: Use tryClaim or tryClaimWithContext to distinguish a busy pool from a timeout while opening or checking a resource.

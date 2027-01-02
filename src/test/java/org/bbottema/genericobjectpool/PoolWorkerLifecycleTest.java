@@ -116,6 +116,71 @@ class PoolWorkerLifecycleTest {
 		assertThat(calls).hasValue(1);
 	}
 
+	@ParameterizedTest
+	@CsvSource({"1", "2"})
+	void shutdownDuringPermissionDrainsTheCallbackWithoutAllocating(final int blockedCheck) throws Exception {
+		final CountDownLatch checking = new CountDownLatch(1);
+		final CountDownLatch finish = new CountDownLatch(1);
+		final AtomicInteger checks = new AtomicInteger();
+		final AtomicInteger allocations = new AtomicInteger();
+		final GenericObjectPool<Integer> pool = pool(PoolWorkerLifecycleTest::daemon, new Allocator<Integer>() {
+			@Override public boolean isBackgroundAllocationAllowed() {
+				if (checks.incrementAndGet() == blockedCheck) {
+					checking.countDown();
+					awaitSignal(finish);
+				}
+				return true;
+			}
+			@Override public Integer allocate() { return allocations.incrementAndGet(); }
+		});
+		try {
+			assertThat(checking.await(5, SECONDS)).isTrue();
+			assertThat(pool.shutdown().isDone()).isFalse();
+		} finally {
+			finish.countDown();
+			result(pool.shutdown());
+		}
+		assertThat(allocations).hasValue(0);
+		assertThat(checks).hasValue(blockedCheck);
+	}
+
+	@Test
+	void shutdownAfterReservationSkipsTheFinalPermissionCall() throws Exception {
+		final CountDownLatch checking = new CountDownLatch(1);
+		final CountDownLatch proceed = new CountDownLatch(1);
+		final CountDownLatch reserved = new CountDownLatch(1);
+		final CountDownLatch release = new CountDownLatch(1);
+		final AtomicInteger checks = new AtomicInteger();
+		final AtomicInteger allocations = new AtomicInteger();
+		final GenericObjectPool<Integer> pool = pool(PoolWorkerLifecycleTest::daemon, new Allocator<Integer>() {
+			@Override public boolean isBackgroundAllocationAllowed() {
+				checks.incrementAndGet();
+				checking.countDown();
+				awaitSignal(proceed);
+				return true;
+			}
+			@Override public Integer allocate() { return allocations.incrementAndGet(); }
+		});
+		try {
+			awaitSignal(checking);
+			// The one available place has been reserved, but the worker has not entered the second check yet.
+			pool.onCapacityChange(() -> {
+				reserved.countDown();
+				awaitSignal(release);
+			});
+			proceed.countDown();
+			awaitSignal(reserved);
+			assertThat(pool.hasCapacity()).isFalse();
+			assertThat(pool.shutdown().isDone()).isFalse();
+		} finally {
+			proceed.countDown();
+			release.countDown();
+			result(pool.shutdown());
+		}
+		assertThat(checks).hasValue(1);
+		assertThat(allocations).hasValue(0);
+	}
+
 	@Test
 	void aPoolPermissionCallbackMustReturnBeforeShutdownCompletes() throws Exception {
 		final CountDownLatch checking = new CountDownLatch(1);

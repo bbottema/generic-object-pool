@@ -721,15 +721,31 @@ public class GenericObjectPool<T> {
 		}
 	}
 
+	private boolean needsCoreAllocation() {
+		// Both counts belong to claimLock. A foreground allocation in progress can already fill the gap.
+		return !isShuttingDown() && currentlyAllocated + pendingAllocations < poolConfig.getCorePoolsize();
+	}
+
+	private boolean hasCoreDemand() {
+		if (poolConfig.getCorePoolsize() == 0) {
+			return false;
+		}
+		claimLock.lock();
+		try {
+			return needsCoreAllocation();
+		} finally {
+			claimLock.unlock();
+		}
+	}
+
 	private Reservation reserveCoreAllocation() {
-		// A declined maintenance attempt must not occupy capacity needed by an explicit claim.
-		if (!backgroundAllocationAllowed()) {
+		// A slow permission check must leave the gap available to an explicit claim.
+		if (!hasCoreDemand() || !backgroundAllocationAllowed()) {
 			return null;
 		}
 		claimLock.lock();
 		try {
-			return !isShuttingDown() && currentlyAllocated + pendingAllocations < poolConfig.getCorePoolsize()
-					? reserveAllocation() : null;
+			return needsCoreAllocation() ? reserveAllocation() : null;
 		} finally {
 			unlockAndSignalCapacity();
 		}
@@ -740,7 +756,8 @@ public class GenericObjectPool<T> {
 		allocatorLock.lock();
 		try {
 			// Core replenishment belongs to the pool, not to whichever caller happened to arrive first.
-			if (!isShuttingDown() && backgroundAllocationAllowed()) {
+			// Shutdown can start while the allocator decides whether to proceed.
+			if (backgroundAllocationAllowed() && !isShuttingDown()) {
 				entry = new PoolableObject<>(this, requireNonNull(allocator.allocate(), "Allocated resource"));
 			}
 		} catch (Throwable failure) {
